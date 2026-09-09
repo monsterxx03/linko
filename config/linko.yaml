@@ -18,6 +18,7 @@ firewall:
     redirect_https: true
     redirect_ssh: false
     force_proxy_hosts: []
+    force_proxy_cidrs: []
 upstream:
     enable: true
     type: socks5

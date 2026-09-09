@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"log/slog"
+	"net"
+	"strings"
 )
 
 type FirewallManagerInterface interface {
@@ -93,4 +95,29 @@ func (fm *FirewallManager) resolveReservedDomains() error {
 	fm.resolvedDomainIPs = ips
 	slog.Info("Resolved reserved domains", "domains", fm.reservedDomains, "ips", ips)
 	return nil
+}
+
+// FilterIPv4CIDRs validates CIDR list entries and keeps only IPv4 networks,
+// normalized to their canonical form. Firewall force sets are IPv4-only
+// (nftables "ipv4_addr" interval sets and pf "inet" tables), so invalid
+// entries and IPv6 CIDRs are dropped with a warning.
+func FilterIPv4CIDRs(cidrs []string) []string {
+	var out []string
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			slog.Warn("invalid force proxy CIDR, skipping", "cidr", c, "error", err)
+			continue
+		}
+		if ipNet.IP.To4() == nil {
+			slog.Warn("force proxy CIDR is not IPv4, skipping", "cidr", c)
+			continue
+		}
+		out = append(out, ipNet.String())
+	}
+	return out
 }

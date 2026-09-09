@@ -141,6 +141,20 @@ Supported whitelist formats:
 
 Traffic to domains not in the whitelist will pass through without interception.
 
+### Force Proxy CIDRs (Optional)
+
+By default, traffic to private/reserved or China IP ranges (when China-IP
+bypass is on) connects directly and never reaches the proxy. Use
+`--force-cidr` to force specific IPv4 networks through the proxy anyway —
+useful for MITM-ing or auditing internal/domestic targets:
+
+```bash
+sudo linko mitm --force-cidr "10.20.1.0/24,192.168.5.0/24"
+```
+
+Note that `--force-cidr` only guarantees the traffic enters the transparent
+proxy. Whether it is actually MITM'd still depends on `--whitelist` (SNI-based).
+
 ### Step 4: Access Admin Interface
 
 Open your browser and navigate to:

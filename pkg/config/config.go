@@ -85,6 +85,11 @@ type FirewallConfig struct {
 	// These hosts will not be added to the reserved list and will always be redirected
 	ForceProxyHosts []string `mapstructure:"force_proxy_hosts" yaml:"force_proxy_hosts"`
 
+	// ForceProxyCIDRs is a list of IPv4 CIDRs that should always be proxied
+	// (e.g., "10.20.1.0/24"). These networks are redirected to the proxy even
+	// if they overlap the reserved list (private/China IP ranges).
+	ForceProxyCIDRs []string `mapstructure:"force_proxy_cidrs" yaml:"force_proxy_cidrs"`
+
 	// ReservedDomains is a list of domains that should be resolved using Chinese DNS
 	// and added to the firewall reserved list (bypass proxy, direct connection)
 	ReservedDomains []string `mapstructure:"reserved_domains" yaml:"reserved_domains"`

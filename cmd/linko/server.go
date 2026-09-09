@@ -145,6 +145,15 @@ func setupFirewall(cfg *config.Config, sc *ServerConfig) *proxy.FirewallManager 
 		slog.Info("resolved force proxy hosts to IPs", "ips", forceProxyIPs)
 	}
 
+	// Append explicitly configured force-proxy CIDRs (validated IPv4 only).
+	// pf tables and nftables interval sets both accept CIDR entries, so these
+	// are merged into the same force set used by ForceProxyHosts.
+	forceCIDRs := proxy.FilterIPv4CIDRs(cfg.Firewall.ForceProxyCIDRs)
+	if len(forceCIDRs) > 0 {
+		slog.Info("force proxy CIDRs configured", "cidrs", forceCIDRs)
+		forceProxyIPs = append(forceProxyIPs, forceCIDRs...)
+	}
+
 	firewallManager := proxy.NewFirewallManager(
 		cfg.ProxyPort(),
 		cfg.DNSServerPort(),
