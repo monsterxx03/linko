@@ -200,7 +200,7 @@ class TrafficEventStore {
   private singleEvent$: EventObservable<TrafficEvent>;
   private allEvents$: EventObservable<TrafficEvent[]>;
 
-  constructor(maxEvents: number = 100) {
+  constructor(maxEvents: number = 2000) {
     this.maxEvents = maxEvents;
     this.singleEvent$ = new EventObservable<TrafficEvent>();
     this.allEvents$ = new EventObservable<TrafficEvent[]>();
@@ -442,7 +442,7 @@ export function SSEProvider({ children }: SSEProviderProps) {
   const [isLLMConnected, setIsLLMConnected] = useState(false);
 
   // Traffic event store (persists across re-renders)
-  const trafficStore = useMemo(() => new TrafficEventStore(100), []);
+  const trafficStore = useMemo(() => new TrafficEventStore(2000), []);
   const trafficEvents$ = trafficStore.singleEventObservable;
   const trafficAllEvents$ = trafficStore.allEventsObservable;
   const clearTraffic = useCallback(() => trafficStore.clear(), [trafficStore]);
@@ -527,7 +527,10 @@ export function SSEProvider({ children }: SSEProviderProps) {
             msg.tools = event.message.tools;
           }
           // 只在有新 tool_results 时才更新
-          if (event.message.tool_results && event.message.tool_results.length > 0) {
+          if (
+            event.message.tool_results &&
+            event.message.tool_results.length > 0
+          ) {
             msg.tool_results = event.message.tool_results;
           }
           // 只在有新 thinking 时才更新
