@@ -103,7 +103,9 @@ func decompressBody(body []byte, contentEncoding string, contentType string, log
 	case "gzip":
 		reader, err := gzip.NewReader(bytes.NewReader(body))
 		if err != nil {
-			logger.Warn("Failed to create gzip reader", "error", err)
+			// Expected while a streamed gzip body is still shorter than its
+			// header (e.g. the first snapshot of a stream), so this is debug.
+			logger.Debug("Failed to create gzip reader", "error", err)
 			return body
 		}
 		defer reader.Close()
