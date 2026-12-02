@@ -29,13 +29,13 @@ var (
 
 // ssePublishState tracks throttled snapshot publishing for one SSE stream.
 type ssePublishState struct {
-	mu          sync.Mutex
-	hostname    string
-	lastLen     int           // body length at last publish
-	lastAt      time.Time     // last publish time (zero = never published)
-	pendingResp *HTTPResponse // latest snapshot, possibly unpublished
-	pendingLen  int           // length of pendingResp.Body
-	timer       *time.Timer   // trailing debounce timer, if any
+	mu         sync.Mutex
+	hostname   string
+	lastRawLen int          // received (still encoded) body length at last publish
+	lastAt     time.Time    // last publish time (zero = never published)
+	pendingMsg *HTTPMessage // latest snapshot; decoded only when published
+	pendingLen int          // received body length of pendingMsg
+	timer      *time.Timer  // trailing debounce timer, if any
 }
 
 func NewSSEInspector(logger *slog.Logger, eventBus *EventBus, hostname string, maxBodySize int64) *SSEInspector {
@@ -124,18 +124,9 @@ func (s *SSEInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 		httpReq = val.(*HTTPRequest)
 	}
 
-	// Body is already decompressed by HTTPProcessor
-	bodyStr := string(httpMsg.Body)
-
-	httpResp := &HTTPResponse{
-		Status:        http.StatusText(httpMsg.StatusCode),
-		StatusCode:    httpMsg.StatusCode,
-		Headers:       httpMsg.Headers,
-		Body:          bodyStr,
-		ContentType:   httpMsg.ContentType,
-		ContentLength: int64(len(bodyStr)),
-		Latency:       0,
-	}
+	// Body may still be encoded if decompression was deferred; decode it here.
+	httpResp := sseResponseFrom(httpMsg)
+	httpResp.Latency = 0
 
 	s.publishTrafficEvent(hostname, requestID, "", httpReq, httpResp)
 }
@@ -146,37 +137,26 @@ func (s *SSEInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		httpReq = val.(*HTTPRequest)
 	}
 
-	// Body is already decompressed by HTTPProcessor
-	bodyStr := string(httpMsg.Body)
-
-	httpResp := &HTTPResponse{
-		Status:        http.StatusText(httpMsg.StatusCode),
-		StatusCode:    httpMsg.StatusCode,
-		Headers:       httpMsg.Headers,
-		Body:          bodyStr,
-		ContentType:   httpMsg.ContentType,
-		ContentLength: int64(len(bodyStr)),
-	}
-
 	st := s.loadPublishState(requestID, hostname)
+	rawLen := len(httpMsg.RawBody)
 
 	st.mu.Lock()
-	st.pendingResp = httpResp
-	st.pendingLen = len(bodyStr)
+	st.pendingMsg = httpMsg
+	st.pendingLen = rawLen
 
 	now := time.Now()
 	due := st.lastAt.IsZero() || // first chunk always publishes (carries the request)
-		len(bodyStr)-st.lastLen >= ssePublishMinBytes ||
+		rawLen-st.lastRawLen >= s.publishMinRawBytes(httpMsg) ||
 		now.Sub(st.lastAt) >= ssePublishInterval
 	if due {
-		st.lastLen = len(bodyStr)
+		st.lastRawLen = rawLen
 		st.lastAt = now
 		if st.timer != nil {
 			st.timer.Stop()
 			st.timer = nil
 		}
 		st.mu.Unlock()
-		s.publishTrafficEvent(hostname, requestID, DirectionServerToClient.String(), httpReq, httpResp)
+		s.publishTrafficEvent(hostname, requestID, DirectionServerToClient.String(), httpReq, sseResponseFrom(httpMsg))
 		return resultData, nil
 	}
 
@@ -190,6 +170,31 @@ func (s *SSEInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	}
 	st.mu.Unlock()
 	return resultData, nil
+}
+
+// publishMinRawBytes is how much the *received* body must grow to trigger a
+// snapshot. The body is measured before decoding, so for compressed streams
+// the count is of compressed bytes; an assumed 4:1 ratio keeps snapshots
+// about as frequent as a threshold on decoded size would.
+func (s *SSEInspector) publishMinRawBytes(httpMsg *HTTPMessage) int {
+	if httpMsg.ContentEncoding != "" {
+		return ssePublishMinBytes / 4
+	}
+	return ssePublishMinBytes
+}
+
+// sseResponseFrom builds the published snapshot of a streamed response,
+// decoding the deferred body at this point only.
+func sseResponseFrom(httpMsg *HTTPMessage) *HTTPResponse {
+	body := httpMsg.DecodedBody()
+	return &HTTPResponse{
+		Status:        http.StatusText(httpMsg.StatusCode),
+		StatusCode:    httpMsg.StatusCode,
+		Headers:       httpMsg.Headers,
+		Body:          string(body),
+		ContentType:   httpMsg.ContentType,
+		ContentLength: int64(len(body)),
+	}
 }
 
 // loadPublishState returns the publish state for requestID, creating it if
@@ -217,20 +222,20 @@ func (s *SSEInspector) trailingPublish(requestID string) {
 	st := val.(*ssePublishState)
 
 	st.mu.Lock()
-	if st.pendingResp == nil || st.pendingLen <= st.lastLen {
+	msg := st.pendingMsg
+	if msg == nil || st.pendingLen <= st.lastRawLen {
 		// Nothing new to publish.
 		st.timer = nil
 		st.mu.Unlock()
 		return
 	}
-	resp := st.pendingResp
-	hostname := st.hostname
-	st.lastLen = st.pendingLen
+	st.lastRawLen = st.pendingLen
 	st.lastAt = time.Now()
 	st.timer = nil
+	hostname := st.hostname
 	st.mu.Unlock()
 
-	s.publishTrafficEvent(hostname, requestID, DirectionServerToClient.String(), nil, resp)
+	s.publishTrafficEvent(hostname, requestID, DirectionServerToClient.String(), nil, sseResponseFrom(msg))
 }
 
 func (s *SSEInspector) publishTrafficEvent(hostname, requestID, direction string, httpReq *HTTPRequest, httpResp *HTTPResponse) {
@@ -275,8 +280,8 @@ func (s *SSEInspector) OnConnectionClosed(connectionID string) {
 		}
 		st := val.(*ssePublishState)
 		st.mu.Lock()
-		resp := st.pendingResp
-		hasUnpublished := resp != nil && st.pendingLen > st.lastLen
+		msg := st.pendingMsg
+		hasUnpublished := msg != nil && st.pendingLen > st.lastRawLen
 		hostname := st.hostname
 		if st.timer != nil {
 			st.timer.Stop()
@@ -285,7 +290,7 @@ func (s *SSEInspector) OnConnectionClosed(connectionID string) {
 		st.mu.Unlock()
 
 		if hasUnpublished {
-			s.publishTrafficEvent(hostname, id, DirectionServerToClient.String(), nil, resp)
+			s.publishTrafficEvent(hostname, id, DirectionServerToClient.String(), nil, sseResponseFrom(msg))
 		}
 		s.publishStates.Delete(key)
 		return true

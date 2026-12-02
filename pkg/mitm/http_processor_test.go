@@ -836,8 +836,10 @@ func TestHTTPProcessor_SSEResponseNotTruncated(t *testing.T) {
 	if !msg.IsSSE {
 		t.Fatal("expected IsSSE to be detected")
 	}
-	if len(msg.Body) != len(sseBody) {
-		t.Errorf("SSE body truncated: got %d bytes, want %d", len(msg.Body), len(sseBody))
+	// SSE bodies are decoded lazily (DecodedBody), but must never be truncated.
+	body := msg.DecodedBody()
+	if len(body) != len(sseBody) {
+		t.Errorf("SSE body truncated: got %d bytes, want %d", len(body), len(sseBody))
 	}
 
 	// Control: non-SSE bodies are still truncated.
@@ -849,5 +851,46 @@ func TestHTTPProcessor_SSEResponseNotTruncated(t *testing.T) {
 	}
 	if len(msg2.Body) != 64 {
 		t.Errorf("non-SSE body should be truncated to 64 bytes, got %d", len(msg2.Body))
+	}
+}
+
+// TestHTTPProcessor_SSEBodyDecompressionDeferred verifies that a compressed
+// SSE response is not decompressed while chunks are still arriving: the body
+// stays encoded until DecodedBody is called. Decompressing on every chunk is
+// what made long streams O(n²).
+func TestHTTPProcessor_SSEBodyDecompressionDeferred(t *testing.T) {
+	logger := slog.Default()
+	processor := NewHTTPProcessor(logger, DefaultMaxBodySize)
+
+	plain := strings.Repeat("data: {\"text\":\"hello\"}\n\n", 50)
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	if _, err := zw.Write([]byte(plain)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	zw.Close()
+
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", compressed.Len())
+	data := append([]byte(resp), compressed.Bytes()...)
+
+	_, msg, _, err := processor.ProcessResponse(data, "req-sse-gzip")
+	if err != nil || msg == nil {
+		t.Fatalf("ProcessResponse failed: msg=%v err=%v", msg, err)
+	}
+	if !msg.IsSSE {
+		t.Fatal("expected IsSSE")
+	}
+	if msg.Body != nil {
+		t.Error("SSE body was decompressed eagerly")
+	}
+	if len(msg.RawBody) == 0 {
+		t.Fatal("expected raw body to be kept")
+	}
+	if got := string(msg.DecodedBody()); got != plain {
+		t.Errorf("DecodedBody = %d bytes, want %d", len(got), len(plain))
+	}
+	// Second call must reuse the decoded body, not decompress again.
+	if got := string(msg.DecodedBody()); got != plain {
+		t.Errorf("second DecodedBody differs: %d bytes", len(got))
 	}
 }

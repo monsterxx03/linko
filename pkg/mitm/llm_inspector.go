@@ -226,7 +226,7 @@ func (l *LLMInspector) inspectResponse(inputData []byte, hostname string, reques
 
 // processSSEStream processes streaming responses
 func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, requestID string) ([]byte, error) {
-	bodyBytes := httpMsg.Body
+	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 {
 		return bodyBytes, nil
 	}
@@ -367,7 +367,7 @@ func (l *LLMInspector) loadToolCalls(requestID string) *streamToolCalls {
 
 // processCompleteResponse processes regular JSON responses
 func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname string, requestID string) {
-	bodyBytes := httpMsg.Body
+	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 {
 		return
 	}

@@ -554,3 +554,68 @@ func TestSSEInspector_ConnectionCloseFlushesTail(t *testing.T) {
 		t.Error("publish state not purged on connection close")
 	}
 }
+
+// TestSSEInspector_GzipStreamPublishesDecodedBody verifies that a compressed,
+// chunked SSE stream is published as decoded text, and that a stream split
+// across reads still produces the full content on the trailing flush (the
+// body is decoded lazily, once per published snapshot).
+func TestSSEInspector_GzipStreamPublishesDecodedBody(t *testing.T) {
+	setTestThrottle(t, 64*1024, 50*time.Millisecond)
+	inspector, sub := newThrottleTestInspector(t)
+	const connID = "conn-gzip"
+	requestID := connID + "-1"
+	sendTestRequest(t, inspector, connID, requestID)
+
+	var plain strings.Builder
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&plain, "data: {\"n\":%d}\n\n", i)
+	}
+
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	zw.Write([]byte(plain.String()))
+	zw.Close()
+
+	// Build a chunked response with 16-byte chunks of the compressed body.
+	header := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+	var raw bytes.Buffer
+	raw.WriteString(header)
+	body := compressed.Bytes()
+	for off := 0; off < len(body); off += 16 {
+		end := min(off+16, len(body))
+		fmt.Fprintf(&raw, "%x\r\n", end-off)
+		raw.Write(body[off:end])
+		raw.WriteString("\r\n")
+	}
+	raw.WriteString("0\r\n\r\n")
+
+	data := raw.Bytes()
+	// Feed it in three reads: the first ends right after the headers, the
+	// other two split the chunked body mid-frame.
+	h := len(header)
+	mid := h + (len(data)-h)/2
+	for _, span := range [][2]int{{0, h}, {h, mid}, {mid, len(data)}} {
+		if _, err := inspector.Inspect(DirectionServerToClient, data[span[0]:span[1]], "example.com", connID, requestID); err != nil {
+			t.Fatalf("inspect failed: %v", err)
+		}
+	}
+
+	// First snapshot right away (it may still be empty: the first read can
+	// carry the headers only, and a gzip stream needs more than that before
+	// anything can be decoded), then the debounced tail.
+	first := receiveTrafficEvent(t, sub, time.Second)
+	if first.Event.Response == nil {
+		t.Fatal("first snapshot has no response")
+	}
+	if strings.Contains(first.Event.Response.Body, "\x1f\x8b") {
+		t.Fatalf("snapshot body looks like raw gzip data: %q", first.Event.Response.Body)
+	}
+
+	tail := receiveTrafficEvent(t, sub, 2*time.Second)
+	if tail.Event.Response == nil {
+		t.Fatal("tail snapshot has no response")
+	}
+	if got, want := tail.Event.Response.Body, plain.String(); got != want {
+		t.Errorf("tail body = %q, want %q", got, want)
+	}
+}

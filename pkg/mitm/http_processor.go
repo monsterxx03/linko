@@ -54,6 +54,39 @@ type HTTPMessage struct {
 	IsResponse  bool
 	StatusCode  int
 	IsSSE       bool
+
+	// RawBody holds the body as received (still compressed) for streamed
+	// responses, whose decompression is deferred until the body is actually
+	// needed. Nil for non-SSE messages, where Body is already decoded.
+	RawBody         []byte
+	ContentEncoding string
+
+	decodeMu     sync.Mutex
+	bodyDecoded  bool
+	decodeLogger *slog.Logger
+}
+
+// DecodedBody returns the message body, decompressing it on first use when
+// decompression was deferred (SSE responses). For non-SSE messages it is
+// simply Body.
+//
+// Streamed responses are rebuilt on every chunk, and decompressing the whole
+// accumulated body each time is O(n²) over the life of the stream. Deferring
+// it lets callers that only need the body when they publish a throttled
+// snapshot pay for decompression once per snapshot instead of once per chunk.
+func (m *HTTPMessage) DecodedBody() []byte {
+	if m.RawBody == nil {
+		return m.Body
+	}
+
+	m.decodeMu.Lock()
+	defer m.decodeMu.Unlock()
+
+	if !m.bodyDecoded {
+		m.Body = decompressBody(m.RawBody, m.ContentEncoding, m.ContentType, m.decodeLogger)
+		m.bodyDecoded = true
+	}
+	return m.Body
 }
 
 // NewHTTPProcessor creates a new HTTPProcessor
@@ -370,6 +403,32 @@ func (p *HTTPProcessor) buildResponseMessage(data []byte) *HTTPMessage {
 	contentType := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(strings.ToLower(contentType), "text/event-stream")
 
+	hostname := ""
+	path := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		hostname = resp.Request.Host
+		path = resp.Request.URL.Path
+	}
+
+	if isSSE {
+		// Defer decompression: the body is rebuilt on every chunk, and only a
+		// throttled snapshot actually needs the decoded form. SSE bodies are
+		// never truncated (truncation would hide the stream's terminating
+		// event for responses over maxBodySize, stalling delta parsing).
+		return &HTTPMessage{
+			Hostname:        hostname,
+			Path:            path,
+			Headers:         extractHeaders(resp.Header),
+			ContentType:     contentType,
+			IsResponse:      true,
+			StatusCode:      resp.StatusCode,
+			IsSSE:           true,
+			RawBody:         bodyBytes,
+			ContentEncoding: getContentEncoding(resp.Header),
+			decodeLogger:    p.logger,
+		}
+	}
+
 	// Only decompress readable content types
 	if isReadableTextType(contentType) {
 		// Decompress if needed
@@ -377,20 +436,8 @@ func (p *HTTPProcessor) buildResponseMessage(data []byte) *HTTPMessage {
 		bodyBytes = decompressBody(bodyBytes, contentEncoding, contentType, p.logger)
 	}
 
-	// Apply body size limit, except for SSE streams: they are parsed
-	// incrementally from the accumulated body, so truncating them would hide
-	// the stream's terminating event for responses over maxBodySize —
-	// stalling delta parsing and preventing end-of-stream state cleanup.
-	if !isSSE {
-		bodyBytes = p.truncateBody(bodyBytes)
-	}
-
-	hostname := ""
-	path := ""
-	if resp.Request != nil && resp.Request.URL != nil {
-		hostname = resp.Request.Host
-		path = resp.Request.URL.Path
-	}
+	// Apply body size limit
+	bodyBytes = p.truncateBody(bodyBytes)
 
 	return &HTTPMessage{
 		Hostname:    hostname,
