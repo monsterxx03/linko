@@ -1,10 +1,12 @@
 package mitm
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/monsterxx03/linko/pkg/mitm/llm"
 )
@@ -405,6 +407,9 @@ func assertLLMStateCleared(t *testing.T, inspector *LLMInspector, requestID stri
 	if _, ok := inspector.accumulatedContent.Load(requestID); ok {
 		t.Error("accumulatedContent entry not cleared")
 	}
+	if _, ok := inspector.toolCalls.Load(requestID); ok {
+		t.Error("toolCalls entry not cleared")
+	}
 	if _, ok := inspector.httpProc.GetPendingMessage(requestID); ok {
 		t.Error("httpProc pending entry not cleared")
 	}
@@ -511,6 +516,84 @@ func TestLLMInspector_SSEStreamLargerThanMaxBodyCompletes(t *testing.T) {
 	}
 	if _, err := inspector.Inspect(DirectionServerToClient, []byte(chunk2), "api.anthropic.com", connID, requestID); err != nil {
 		t.Fatalf("chunk2 inspect failed: %v", err)
+	}
+
+	assertLLMStateCleared(t, inspector, requestID)
+}
+
+// TestLLMInspector_StreamingToolCallAcrossReads verifies that a streamed tool
+// call announced in one read keeps its name, ID and arguments when the
+// arguments arrive in later reads. The provider parsers only see the bytes of
+// a single read, so the inspector has to carry the call forward itself;
+// before this, every multi-read tool call reached the UI with no arguments.
+func TestLLMInspector_StreamingToolCallAcrossReads(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "api.openai.com", nil)
+	const connID = "conn-tool"
+	requestID := connID + "-1"
+
+	reqBody := `{"messages":[{"role":"user","content":"weather?"}]}`
+	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(req), "api.openai.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+
+	sub := eventBus.SubscribeWithName("test")
+	defer eventBus.Unsubscribe(sub)
+
+	callStart := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather"}}]}}]}` + "\n\n"
+	callArgs1 := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}` + "\n\n"
+	callArgs2 := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"SF\"}"}}]}}]}` + "\n\n"
+	finish := `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"
+
+	// Three separate reads: announcement, then the arguments in two pieces.
+	for i, chunk := range []string{sseResponseHeaders + callStart, callArgs1, callArgs2, finish} {
+		if _, err := inspector.Inspect(DirectionServerToClient, []byte(chunk), "api.openai.com", connID, requestID); err != nil {
+			t.Fatalf("chunk %d inspect failed: %v", i, err)
+		}
+	}
+
+	var msg *llm.LLMMessageEvent
+	timeout := time.After(2 * time.Second)
+	for msg == nil {
+		select {
+		case pe := <-sub.Channel:
+			if pe.Err != nil {
+				t.Fatalf("serialization error: %v", pe.Err)
+			}
+			var event TrafficEvent
+			if err := json.Unmarshal(pe.Data, &event); err != nil {
+				t.Fatalf("bad payload: %v", err)
+			}
+			if event.Direction != "llm_message" {
+				continue
+			}
+			raw, err := json.Marshal(event.Extra)
+			if err != nil {
+				t.Fatalf("re-marshal extra: %v", err)
+			}
+			ev := &llm.LLMMessageEvent{}
+			if err := json.Unmarshal(raw, ev); err != nil {
+				t.Fatalf("decode message event: %v", err)
+			}
+			if ev.Message.Role == "assistant" {
+				msg = ev
+			}
+		case <-timeout:
+			t.Fatal("no assistant llm_message event published")
+		}
+	}
+
+	if len(msg.Message.ToolCalls) != 1 {
+		t.Fatalf("tool calls = %d, want 1: %+v", len(msg.Message.ToolCalls), msg.Message.ToolCalls)
+	}
+	call := msg.Message.ToolCalls[0]
+	if call.ID != "call_1" || call.Function.Name != "get_weather" {
+		t.Errorf("tool call = %+v, want call_1/get_weather", call)
+	}
+	if want := `{"city":"SF"}`; call.Function.Arguments != want {
+		t.Errorf("arguments = %q, want %q", call.Function.Arguments, want)
 	}
 
 	assertLLMStateCleared(t, inspector, requestID)

@@ -21,7 +21,92 @@ type LLMInspector struct {
 	conversationIDs    sync.Map // requestID -> string (conversationID)
 	processedBytes     sync.Map // requestID -> int (last processed byte position)
 	accumulatedContent sync.Map // requestID -> string (accumulated content for streaming)
+	toolCalls          sync.Map // requestID -> *streamToolCalls (accumulated tool calls)
 	providerMatcher    *llm.ProviderMatcher
+}
+
+// streamToolCalls accumulates tool calls of one streaming response across
+// reads. The provider parsers only see the bytes of a single read, so a call
+// whose name/ID was announced in an earlier chunk (and whose argument deltas
+// therefore arrive without an ID) must be carried forward here — otherwise
+// every tool call spanning more than one read loses its arguments.
+type streamToolCalls struct {
+	mu      sync.Mutex
+	order   []string                 // IDs in first-seen order
+	calls   map[string]*llm.ToolCall // ID -> call
+	pending string                   // ID of the most recently started call
+}
+
+func newStreamToolCalls() *streamToolCalls {
+	return &streamToolCalls{calls: make(map[string]*llm.ToolCall)}
+}
+
+// record folds one delta into the accumulated calls and returns the ID of the
+// call the delta belongs to ("" if it is not a tool delta).
+func (s *streamToolCalls) record(delta llm.TokenDelta) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if delta.ToolName != "" && delta.ToolID != "" {
+		call, exists := s.calls[delta.ToolID]
+		if !exists {
+			call = &llm.ToolCall{
+				ID:   delta.ToolID,
+				Type: "function",
+				Function: llm.FunctionCall{
+					Name: delta.ToolName,
+				},
+			}
+			s.calls[delta.ToolID] = call
+			s.order = append(s.order, delta.ToolID)
+		} else if call.Function.Name == "" {
+			call.Function.Name = delta.ToolName
+		}
+		s.pending = delta.ToolID
+		if delta.ToolData == "" {
+			return delta.ToolID
+		}
+	}
+
+	if delta.ToolData == "" {
+		// Not a tool delta (plain text/thinking): no tool to attribute.
+		return ""
+	}
+
+	id := delta.ToolID
+	if id == "" {
+		// Argument delta without an ID: it belongs to the call started most
+		// recently, whose ID was seen in an earlier read.
+		id = s.pending
+	}
+	if id == "" {
+		return ""
+	}
+	call, exists := s.calls[id]
+	if !exists {
+		// Arguments arrived before the call was announced: start an entry so
+		// the data is not dropped; the name/ID can still be filled in later.
+		call = &llm.ToolCall{ID: id, Type: "function"}
+		s.calls[id] = call
+		s.order = append(s.order, id)
+	}
+	call.Function.Arguments += delta.ToolData
+	return id
+}
+
+// snapshot returns a copy of the accumulated calls in first-seen order.
+func (s *streamToolCalls) snapshot() []llm.ToolCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.order) == 0 {
+		return nil
+	}
+	calls := make([]llm.ToolCall, 0, len(s.order))
+	for _, id := range s.order {
+		calls = append(calls, *s.calls[id])
+	}
+	return calls
 }
 
 // NewLLMInspector creates a new LLMInspector
@@ -190,39 +275,17 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		accumulatedContent = val.(string)
 	}
 
-	// Accumulate tool calls for streaming completion
-	toolCallsByID := make(map[string]*llm.ToolCall)
-	var currentToolID string
+	// Accumulate tool calls for streaming completion. State lives in the
+	// inspector (not locally) because a tool call is usually announced in one
+	// read and its arguments stream in later reads.
+	toolState := l.loadToolCalls(requestID)
 
 	for _, delta := range deltas {
 		// Accumulate content
 		accumulatedContent += delta.Text
 
-		// Accumulate tool calls
-		if delta.ToolName != "" && delta.ToolID != "" {
-			// New tool call started
-			toolCallsByID[delta.ToolID] = &llm.ToolCall{
-				ID:   delta.ToolID,
-				Type: "function",
-				Function: llm.FunctionCall{
-					Name:      delta.ToolName,
-					Arguments: "",
-				},
-			}
-			currentToolID = delta.ToolID
-		}
-		if delta.ToolData != "" {
-			// Append tool arguments data
-			toolID := delta.ToolID
-			if toolID == "" {
-				toolID = currentToolID
-			}
-			if toolID != "" {
-				if toolCall, exists := toolCallsByID[toolID]; exists {
-					toolCall.Function.Arguments += delta.ToolData
-				}
-			}
-		}
+		// Accumulate tool calls across reads
+		toolID := toolState.record(delta)
 
 		event := &llm.LLMTokenEvent{
 			ID:             requestID, // 复用同一个 ID
@@ -230,7 +293,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 			Delta:          delta.Text,
 			Thinking:       delta.Thinking,
 			ToolName:       delta.ToolName,
-			ToolID:         delta.ToolID,
+			ToolID:         toolID,
 			ToolData:       delta.ToolData,
 			IsComplete:     delta.IsComplete,
 			StopReason:     delta.StopReason,
@@ -241,14 +304,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		l.publishEvent("llm_token", event)
 
 		if delta.IsComplete {
-			// Convert accumulated tool calls to slice
-			var toolCallsSlice []llm.ToolCall
-			if len(toolCallsByID) > 0 {
-				toolCallsSlice = make([]llm.ToolCall, 0, len(toolCallsByID))
-				for _, toolCall := range toolCallsByID {
-					toolCallsSlice = append(toolCallsSlice, *toolCall)
-				}
-			}
+			toolCallsSlice := toolState.snapshot()
 
 			// Publish message event for streaming completion (使用相同 ID，前端会更新)
 			msgEvent := &llm.LLMMessageEvent{
@@ -274,6 +330,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 			l.requestPaths.Delete(requestID)
 			l.conversationIDs.Delete(requestID)
 			l.processedBytes.Delete(requestID)
+			l.toolCalls.Delete(requestID)
 			l.httpProc.ClearPending(requestID)
 		} else {
 			// 保存累积内容以便后续 chunk 使用
@@ -293,7 +350,19 @@ func (l *LLMInspector) OnConnectionClosed(connectionID string) {
 	deleteKeysByPrefix(&l.conversationIDs, prefix)
 	deleteKeysByPrefix(&l.processedBytes, prefix)
 	deleteKeysByPrefix(&l.accumulatedContent, prefix)
+	deleteKeysByPrefix(&l.toolCalls, prefix)
 	l.httpProc.ClearPendingByPrefix(prefix)
+}
+
+// loadToolCalls returns the tool-call accumulator for requestID, creating it
+// if needed.
+func (l *LLMInspector) loadToolCalls(requestID string) *streamToolCalls {
+	if val, exists := l.toolCalls.Load(requestID); exists {
+		return val.(*streamToolCalls)
+	}
+	state := newStreamToolCalls()
+	actual, _ := l.toolCalls.LoadOrStore(requestID, state)
+	return actual.(*streamToolCalls)
 }
 
 // processCompleteResponse processes regular JSON responses
