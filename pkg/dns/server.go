@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,9 +40,11 @@ func NewDNSServer(addr string, splitter *DNSSplitter, cache *DNSCache) *DNSServe
 // Start starts the DNS server (UDP only for transparent proxy)
 func (s *DNSServer) Start() error {
 
-	// Create UDP handler
+	// Create UDP handler. It is wired into the server directly, not through
+	// dns.HandleFunc: registering on the package-global mux is unnecessary
+	// here and makes a second Start (or another server in the same process)
+	// panic with a duplicate-handler error.
 	udpHandler := s.handleDNS
-	dns.HandleFunc(".", udpHandler)
 
 	// Create UDP server
 	s.serverUDP = &dns.Server{
@@ -218,7 +221,9 @@ func (s *DNSServer) HealthCheck() error {
 	req := new(dns.Msg)
 	req.SetQuestion("google.com.", dns.TypeA)
 
-	resp, _, err := c.Exchange(req, net.JoinHostPort(s.addr, "53"))
+	// s.addr may or may not already carry a port.
+	host, port := serverHostPort(s.addr)
+	resp, _, err := c.Exchange(req, net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return fmt.Errorf("DNS health check failed: %v", err)
 	}

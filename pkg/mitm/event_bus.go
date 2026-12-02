@@ -142,32 +142,36 @@ func (eb *EventBus) Publish(event *TrafficEvent) {
 	eb.mu.Unlock()
 }
 
+// subscriberChannelSize is the buffer size of a subscriber's channel.
+const subscriberChannelSize = 100
+
 // Subscribe creates a new subscriber and returns it
 func (eb *EventBus) Subscribe() *Subscriber {
 	subscriber := &Subscriber{
 		ID:      time.Now().Format("20060102150405.000000") + "-sub",
-		Name:    "",                              // Name can be set by caller for logging
-		Channel: make(chan *PublishedEvent, 100), // Buffered channel to prevent blocking
+		Name:    "", // Name can be set by caller for logging
+		Channel: make(chan *PublishedEvent, subscriberChannelSize),
 	}
 
 	eb.mu.Lock()
-	eb.subscribers[subscriber] = true
 
-	// Copy historical events for replay
-	historicalEvents := make([]*PublishedEvent, len(eb.history))
-	copy(historicalEvents, eb.history)
-	eb.mu.Unlock()
-
-	// Send historical events in a new goroutine (oldest to newest)
-	go func() {
-		for _, ev := range historicalEvents {
-			select {
-			case subscriber.Channel <- ev:
-			default:
-				// Channel full, skip this historical event
-			}
+	// Replay history into the channel before the subscriber goes live:
+	//  - history is always queued ahead of live events, and
+	//  - the replay cannot race with Unsubscribe closing the channel (a
+	//    goroutine sending after Subscribe returned could otherwise panic
+	//    with "send on closed channel" when a client disconnected early).
+	// When history exceeds the buffer, the oldest entries are dropped.
+	for _, ev := range eb.history {
+		select {
+		case subscriber.Channel <- ev:
+		default:
+			<-subscriber.Channel
+			subscriber.Channel <- ev
 		}
-	}()
+	}
+
+	eb.subscribers[subscriber] = true
+	eb.mu.Unlock()
 
 	return subscriber
 }

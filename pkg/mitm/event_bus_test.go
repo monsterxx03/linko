@@ -136,3 +136,50 @@ var errTestSerialize = &testSerializeError{msg: "serialize failed"}
 type testSerializeError struct{ msg string }
 
 func (e *testSerializeError) Error() string { return e.msg }
+
+// TestEventBusHistoryReplayOrder verifies that replayed history reaches a new
+// subscriber before any live event, in publication order.
+func TestEventBusHistoryReplayOrder(t *testing.T) {
+	bus := NewEventBus(slog.Default(), 10)
+	for _, host := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		bus.Publish(&TrafficEvent{Hostname: host})
+	}
+
+	sub := bus.Subscribe()
+	defer bus.Unsubscribe(sub)
+
+	bus.Publish(&TrafficEvent{Hostname: "live.example.com"})
+
+	want := []string{"a.example.com", "b.example.com", "c.example.com", "live.example.com"}
+	for i, w := range want {
+		pe := receivePublished(t, sub)
+		var ev TrafficEvent
+		if err := json.Unmarshal(pe.Data, &ev); err != nil {
+			t.Fatalf("event %d: bad payload: %v", i, err)
+		}
+		if ev.Hostname != w {
+			t.Errorf("event %d hostname = %q, want %q", i, ev.Hostname, w)
+		}
+	}
+}
+
+// TestEventBusSubscribeUnsubscribeRace hammers the subscribe/unsubscribe path
+// with a full history. Replaying history from a goroutine after Subscribe
+// returned could send on a channel Unsubscribe had already closed, panicking
+// the process when an SSE client disconnected early.
+func TestEventBusSubscribeUnsubscribeRace(t *testing.T) {
+	bus := NewEventBus(slog.Default(), 200)
+	for i := 0; i < 200; i++ {
+		bus.Publish(&TrafficEvent{Hostname: "h.example.com"})
+	}
+
+	for i := 0; i < 200; i++ {
+		sub := bus.Subscribe()
+		bus.Unsubscribe(sub)
+	}
+
+	// Unsubscribing twice must not close the channel twice.
+	sub := bus.Subscribe()
+	bus.Unsubscribe(sub)
+	bus.Unsubscribe(sub)
+}
