@@ -33,8 +33,10 @@ export interface TrafficEvent {
 }
 
 // LLM Event types
+export type MessageRole = "user" | "assistant" | "system" | "tool";
+
 export interface LLMMessage {
-  role: "user" | "assistant" | "system" | "tool";
+  role: MessageRole;
   content: string[];
   name?: string;
   tool_calls?: ToolCall[];
@@ -95,83 +97,97 @@ export interface ConversationUpdateEvent {
   model?: string;
 }
 
-// Simple observable for events
-type Subscriber<T> = (event: T) => void;
+// Simple observable for store snapshots
+type Subscriber<T> = (value: T) => void;
 
-class EventObservable<T> {
+class StoreObservable<T> {
   private subscribers: Set<Subscriber<T>> = new Set();
-  private currentValue: T | null = null;
-  private hasValue: boolean = false;
+  private currentValue: T;
+
+  constructor(initialValue: T) {
+    this.currentValue = initialValue;
+  }
 
   subscribe(callback: Subscriber<T>): () => void {
     this.subscribers.add(callback);
-    // Emit current value to new subscriber if available
-    if (this.hasValue && this.currentValue !== null) {
-      callback(this.currentValue);
-    }
+    callback(this.currentValue);
     return () => this.subscribers.delete(callback);
   }
 
-  emit(event: T): void {
-    this.currentValue = event;
-    this.hasValue = true;
-    this.subscribers.forEach((callback) => callback(event));
+  emit(value: T): void {
+    this.currentValue = value;
+    this.subscribers.forEach((callback) => callback(value));
   }
 }
 
-// Single SSE connection that can emit multiple event types
+type SSEStatusHandler = (connected: boolean, error: string | null) => void;
+
+// Single SSE connection that dispatches typed server events directly
 class SharedSSEConnection {
   private eventSource: EventSource | null = null;
-  private isConnected: boolean = false;
   private url: string = "";
   private eventHandlers: Map<string, (data: unknown) => void> = new Map();
+  private onStatusChange?: SSEStatusHandler;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
 
   connect(
     url: string,
     eventHandlers: Record<string, (data: unknown) => void>,
+    onStatusChange?: SSEStatusHandler,
   ): void {
     this.url = url;
     this.eventHandlers = new Map(Object.entries(eventHandlers));
+    this.onStatusChange = onStatusChange;
 
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     if (this.eventSource) {
       this.eventSource.close();
     }
 
-    this.eventSource = new EventSource(url);
-    this.isConnected = false;
+    const es = new EventSource(url);
+    this.eventSource = es;
+    this.onStatusChange?.(false, null);
 
-    // Handle welcome event
-    this.eventSource.addEventListener("welcome", () => {
-      this.isConnected = true;
+    es.addEventListener("welcome", () => {
+      this.onStatusChange?.(true, null);
     });
 
-    // Handle registered event types
     this.eventHandlers.forEach((handler, eventName) => {
-      this.eventSource?.addEventListener(eventName, (event) => {
+      es.addEventListener(eventName, (event) => {
         try {
-          const data = JSON.parse(event.data);
-          handler(data);
+          handler(JSON.parse(event.data));
         } catch (e) {
           console.error(`Failed to parse ${eventName} event:`, e);
         }
       });
     });
 
-    // Handle errors
-    this.eventSource.addEventListener("error", () => {
-      this.isConnected = false;
-      if (this.eventSource?.readyState === EventSource.CLOSED) {
+    es.addEventListener("error", () => {
+      const closed = es.readyState === EventSource.CLOSED;
+      this.onStatusChange?.(false, closed ? "SSE connection closed" : null);
+      if (closed) {
         this.scheduleReconnect();
       }
     });
+  }
+
+  reconnect(): void {
+    if (!this.url) return;
+    this.connect(
+      this.url,
+      Object.fromEntries(this.eventHandlers),
+      this.onStatusChange,
+    );
   }
 
   private scheduleReconnect(): void {
     if (this.reconnectTimeout) return;
     this.reconnectTimeout = setTimeout(() => {
       this.reconnectTimeout = null;
-      this.connect(this.url, Object.fromEntries(this.eventHandlers));
+      this.reconnect();
     }, 3000);
   }
 
@@ -183,12 +199,8 @@ class SharedSSEConnection {
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
-      this.isConnected = false;
+      this.onStatusChange?.(false, null);
     }
-  }
-
-  getConnectionStatus(): boolean {
-    return this.isConnected;
   }
 }
 
@@ -201,30 +213,24 @@ function scheduleCoalesced(fn: () => void): { cancel: () => void } {
   return { cancel: () => clearTimeout(id) };
 }
 
-// Traffic event storage with observable
+// Traffic event storage with coalesced observable
 class TrafficEventStore {
   private eventsMap: Map<string, TrafficEvent> = new Map();
   private order: string[] = [];
   private maxEvents: number;
-  private singleEvent$: EventObservable<TrafficEvent>;
-  private allEvents$: EventObservable<TrafficEvent[]>;
+  private allEvents$: StoreObservable<TrafficEvent[]>;
   private pendingFlush: { cancel: () => void } | null = null;
 
   constructor(maxEvents: number = 2000) {
     this.maxEvents = maxEvents;
-    this.singleEvent$ = new EventObservable<TrafficEvent>();
-    this.allEvents$ = new EventObservable<TrafficEvent[]>();
+    this.allEvents$ = new StoreObservable<TrafficEvent[]>([]);
   }
 
-  get singleEventObservable(): EventObservable<TrafficEvent> {
-    return this.singleEvent$;
-  }
-
-  get allEventsObservable(): EventObservable<TrafficEvent[]> {
+  get allEventsObservable(): StoreObservable<TrafficEvent[]> {
     return this.allEvents$;
   }
 
-  getAll(): TrafficEvent[] {
+  private getAll(): TrafficEvent[] {
     return this.order
       .map((id) => this.eventsMap.get(id))
       .filter((e): e is TrafficEvent => e !== undefined);
@@ -243,9 +249,6 @@ class TrafficEventStore {
     if (!eventId) return;
 
     const existing = this.eventsMap.get(eventId);
-    const isNew = !existing;
-
-    // Merge event data
     const mergedEvent: TrafficEvent = existing
       ? {
           ...existing,
@@ -257,7 +260,7 @@ class TrafficEventStore {
 
     this.eventsMap.set(eventId, mergedEvent);
 
-    if (isNew) {
+    if (!existing) {
       this.order.unshift(eventId);
       if (this.order.length > this.maxEvents) {
         const removedId = this.order.pop();
@@ -267,8 +270,6 @@ class TrafficEventStore {
       }
     }
 
-    // Emit to subscribers (batch full-list re-renders per frame)
-    this.singleEvent$.emit(mergedEvent);
     this.scheduleFlush();
   }
 
@@ -297,7 +298,7 @@ export interface Conversation {
 
 export interface Message {
   id: string;
-  role: string;
+  role: MessageRole;
   content: string[];
   tool_calls?: ToolCall[];
   streaming_tool_calls?: StreamingToolCall[];
@@ -319,40 +320,29 @@ interface StreamingToolCall {
   arguments: string;
 }
 
-// LLM Conversation store with observable
+// LLM Conversation store with coalesced observable
 class LLMConversationStore {
   private conversationsMap: Map<string, Conversation> = new Map();
   private maxConversations: number;
-  private observable: EventObservable<Conversation[]>;
-  private currentId$: EventObservable<string | null>;
+  private observable: StoreObservable<Conversation[]>;
   private pendingFlush: { cancel: () => void } | null = null;
 
   constructor(maxConversations: number = 50) {
     this.maxConversations = maxConversations;
-    this.observable = new EventObservable<Conversation[]>();
-    this.currentId$ = new EventObservable<string | null>();
+    this.observable = new StoreObservable<Conversation[]>([]);
   }
 
-  get conversationsObservable(): EventObservable<Conversation[]> {
+  get conversationsObservable(): StoreObservable<Conversation[]> {
     return this.observable;
   }
 
-  get currentIdObservable(): EventObservable<string | null> {
-    return this.currentId$;
-  }
-
-  getAll(): Conversation[] {
+  private getAll(): Conversation[] {
     return Array.from(this.conversationsMap.values())
       .sort((a, b) => b.started_at - a.started_at)
       .slice(0, this.maxConversations);
   }
 
-  getConversation(id: string): Conversation | undefined {
-    return this.conversationsMap.get(id);
-  }
-
-  // Get or create conversation
-  getOrCreate(conversationId: string): Conversation {
+  private getOrCreate(conversationId: string): Conversation {
     const existing = this.conversationsMap.get(conversationId);
     if (existing) return existing;
 
@@ -376,18 +366,166 @@ class LLMConversationStore {
     });
   }
 
-  updateConversation(
+  private updateConversation(
     conversationId: string,
     update: Partial<Conversation>,
   ): void {
     const conv = this.getOrCreate(conversationId);
-    const updatedConv = { ...conv, ...update, last_updated: Date.now() };
-    this.conversationsMap.set(conversationId, updatedConv);
+    this.conversationsMap.set(conversationId, {
+      ...conv,
+      ...update,
+      last_updated: Date.now(),
+    });
     this.scheduleFlush();
   }
 
-  setCurrentId(id: string | null): void {
-    this.currentId$.emit(id);
+  handleMessage(event: LLMMessageEvent): void {
+    if (!event.conversation_id || !event.message) return;
+
+    const conv = this.getOrCreate(event.conversation_id);
+    const incoming = event.message;
+    const newContent = incoming.content ?? [];
+    const ts = new Date(event.timestamp).getTime();
+
+    const messageIndex = conv.messages.findIndex((m) => m.id === event.id);
+    if (messageIndex >= 0) {
+      const msg = conv.messages[messageIndex];
+      msg.role = incoming.role;
+
+      // 仅在有非空内容时更新，避免覆盖流式阶段累积的文本
+      if (newContent.some((c) => c.trim() !== "")) {
+        msg.content = newContent;
+      }
+      if (incoming.tool_calls && incoming.tool_calls.length > 0) {
+        msg.tool_calls = incoming.tool_calls;
+      }
+      msg.tokens = event.token_count;
+      msg.timestamp = ts;
+      if (incoming.system && incoming.system.length > 0) {
+        msg.system_prompts = incoming.system;
+      }
+      if (incoming.tools && incoming.tools.length > 0) {
+        msg.tools = incoming.tools;
+      }
+      if (incoming.tool_results && incoming.tool_results.length > 0) {
+        msg.tool_results = incoming.tool_results;
+      }
+      if (incoming.thinking && incoming.thinking.trim() !== "") {
+        msg.thinking = incoming.thinking;
+      }
+    } else {
+      conv.messages.push({
+        id: event.id,
+        role: incoming.role,
+        content: newContent,
+        tool_calls: incoming.tool_calls,
+        tool_results: incoming.tool_results,
+        tokens: event.token_count,
+        timestamp: ts,
+        system_prompts: incoming.system,
+        tools: incoming.tools,
+        thinking: incoming.thinking || "",
+        streaming_tool_calls: [],
+      });
+    }
+
+    this.updateConversation(event.conversation_id, {
+      messages: [...conv.messages],
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.total_tokens ? { total_tokens: event.total_tokens } : {}),
+    });
+  }
+
+  handleToken(event: LLMTokenEvent): void {
+    if (!event.conversation_id) return;
+
+    const conv = this.conversationsMap.get(event.conversation_id);
+    if (!conv) return;
+
+    let msg = conv.messages.find((m) => m.id === event.id);
+    if (!msg) {
+      msg = {
+        id: event.id,
+        role: "assistant",
+        content: [""],
+        thinking: "",
+        streaming_tool_calls: [],
+        timestamp: Date.now(),
+      };
+      conv.messages.push(msg);
+    }
+
+    // Apply trailing delta/thinking/tool_data even when is_complete is true on
+    // the same event.
+    if (event.tool_name || event.tool_data || event.tool_id) {
+      if (!msg.streaming_tool_calls) {
+        msg.streaming_tool_calls = [];
+      }
+      let currentTool = event.tool_id
+        ? msg.streaming_tool_calls.find((tc) => tc.id === event.tool_id)
+        : msg.streaming_tool_calls[msg.streaming_tool_calls.length - 1];
+
+      if (!currentTool && (event.tool_name || event.tool_id)) {
+        currentTool = {
+          id: event.tool_id,
+          name: event.tool_name,
+          arguments: "",
+        };
+        msg.streaming_tool_calls.push(currentTool);
+      }
+      if (event.tool_name && currentTool && !currentTool.name) {
+        currentTool.name = event.tool_name;
+      }
+      if (event.tool_data && currentTool) {
+        currentTool.arguments += event.tool_data;
+      }
+    } else if (event.delta) {
+      const lastIndex = msg.content.length - 1;
+      const newContent = [...msg.content];
+      if (lastIndex >= 0) {
+        newContent[lastIndex] = (newContent[lastIndex] || "") + event.delta;
+      } else {
+        newContent.push(event.delta);
+      }
+      msg.content = newContent;
+    }
+
+    if (event.thinking) {
+      msg.thinking = (msg.thinking || "") + event.thinking;
+    }
+
+    if (event.is_complete) {
+      if (msg.streaming_tool_calls && msg.streaming_tool_calls.length > 0) {
+        msg.tool_calls = msg.streaming_tool_calls
+          .filter((tc) => tc.id && tc.name)
+          .map((tc) => ({
+            id: tc.id!,
+            type: "function" as const,
+            function: { name: tc.name!, arguments: tc.arguments },
+          }));
+        msg.streaming_tool_calls = undefined;
+      }
+      msg.is_streaming = false;
+      this.updateConversation(event.conversation_id, {
+        status: "complete",
+        messages: [...conv.messages],
+      });
+    } else {
+      msg.is_streaming = true;
+      this.updateConversation(event.conversation_id, {
+        messages: [...conv.messages],
+      });
+    }
+  }
+
+  handleConversationUpdate(event: ConversationUpdateEvent): void {
+    if (!event.conversation_id) return;
+    this.updateConversation(event.conversation_id, {
+      status: event.status,
+      message_count: event.message_count,
+      ...(event.total_tokens > 0 ? { total_tokens: event.total_tokens } : {}),
+      ...(event.model ? { model: event.model } : {}),
+    });
   }
 
   clear(): void {
@@ -397,73 +535,21 @@ class LLMConversationStore {
     }
     this.conversationsMap.clear();
     this.observable.emit([]);
-    this.currentId$.emit(null);
-  }
-}
-
-// LLM SSE connection with typed observables
-class LLMSSEConnection {
-  private connection: SharedSSEConnection;
-  private messageEvents$: EventObservable<LLMMessageEvent>;
-  private tokenEvents$: EventObservable<LLMTokenEvent>;
-  private conversationEvents$: EventObservable<ConversationUpdateEvent>;
-
-  constructor() {
-    this.connection = new SharedSSEConnection();
-    this.messageEvents$ = new EventObservable<LLMMessageEvent>();
-    this.tokenEvents$ = new EventObservable<LLMTokenEvent>();
-    this.conversationEvents$ = new EventObservable<ConversationUpdateEvent>();
-  }
-
-  connect(url: string): void {
-    this.connection.connect(url, {
-      llm_message: (data: unknown) => {
-        this.messageEvents$.emit(data as LLMMessageEvent);
-      },
-      llm_token: (data: unknown) => {
-        this.tokenEvents$.emit(data as LLMTokenEvent);
-      },
-      conversation: (data: unknown) => {
-        this.conversationEvents$.emit(data as ConversationUpdateEvent);
-      },
-      welcome: () => {
-        // Welcome is handled by SharedSSEConnection
-      },
-    });
-  }
-
-  disconnect(): void {
-    this.connection.disconnect();
-  }
-
-  getConnectionStatus(): boolean {
-    return this.connection.getConnectionStatus();
-  }
-
-  get observables() {
-    return {
-      message: this.messageEvents$,
-      token: this.tokenEvents$,
-      conversation: this.conversationEvents$,
-    };
   }
 }
 
 // SSE Context interface
 interface SSEContextType {
-  trafficEvents$: EventObservable<TrafficEvent>;
-  trafficAllEvents$: EventObservable<TrafficEvent[]>;
+  trafficAllEvents$: StoreObservable<TrafficEvent[]>;
   clearTraffic: () => void;
-  llmEvents$: {
-    message: EventObservable<LLMMessageEvent>;
-    token: EventObservable<LLMTokenEvent>;
-    conversation: EventObservable<ConversationUpdateEvent>;
-  };
-  llmConversations$: EventObservable<Conversation[]>;
-  llmCurrentId$: EventObservable<string | null>;
+  reconnectTraffic: () => void;
+  llmConversations$: StoreObservable<Conversation[]>;
   clearLLM: () => void;
+  reconnectLLM: () => void;
   isTrafficConnected: boolean;
+  trafficError: string | null;
   isLLMConnected: boolean;
+  llmError: string | null;
 }
 
 const SSEContext = createContext<SSEContextType | null>(null);
@@ -474,264 +560,78 @@ interface SSEProviderProps {
 
 export function SSEProvider({ children }: SSEProviderProps) {
   const [isTrafficConnected, setIsTrafficConnected] = useState(false);
+  const [trafficError, setTrafficError] = useState<string | null>(null);
   const [isLLMConnected, setIsLLMConnected] = useState(false);
+  const [llmError, setLLMError] = useState<string | null>(null);
 
-  // Traffic event store (persists across re-renders)
   const trafficStore = useMemo(() => new TrafficEventStore(2000), []);
-  const trafficEvents$ = trafficStore.singleEventObservable;
   const trafficAllEvents$ = trafficStore.allEventsObservable;
   const clearTraffic = useCallback(() => trafficStore.clear(), [trafficStore]);
 
-  // LLM conversation store (persists across re-renders)
   const llmStore = useMemo(() => new LLMConversationStore(50), []);
   const llmConversations$ = llmStore.conversationsObservable;
-  const llmCurrentId$ = llmStore.currentIdObservable;
   const clearLLM = useCallback(() => llmStore.clear(), [llmStore]);
 
-  // LLM connection with shared EventSource
-  const llmConnection = useMemo(() => new LLMSSEConnection(), []);
-  const llmEvents$ = useMemo(() => llmConnection.observables, [llmConnection]);
+  const trafficConnection = useMemo(() => new SharedSSEConnection(), []);
+  const llmConnection = useMemo(() => new SharedSSEConnection(), []);
+
+  const reconnectTraffic = useCallback(
+    () => trafficConnection.reconnect(),
+    [trafficConnection],
+  );
+  const reconnectLLM = useCallback(
+    () => llmConnection.reconnect(),
+    [llmConnection],
+  );
 
   // Connect to traffic SSE
   useEffect(() => {
-    const trafficConnection = new SharedSSEConnection();
-
-    trafficConnection.connect("/api/mitm/traffic/sse", {
-      traffic: (data: unknown) => {
-        trafficStore.addEvent(data as TrafficEvent);
+    trafficConnection.connect(
+      "/api/mitm/traffic/sse",
+      {
+        traffic: (data: unknown) => trafficStore.addEvent(data as TrafficEvent),
       },
-      welcome: () => {},
-    });
+      (connected, error) => {
+        setIsTrafficConnected(connected);
+        setTrafficError(error);
+      },
+    );
 
-    // Update connection status
-    const checkConnection = setInterval(() => {
-      setIsTrafficConnected(trafficConnection.getConnectionStatus());
-    }, 1000);
+    return () => trafficConnection.disconnect();
+  }, [trafficConnection, trafficStore]);
 
-    return () => {
-      clearInterval(checkConnection);
-      trafficConnection.disconnect();
-    };
-  }, [trafficStore]);
-
-  // Connect to LLM conversation SSE (single connection)
+  // Connect to LLM conversation SSE
   useEffect(() => {
-    llmConnection.connect("/api/llm/conversation/sse");
-
-    // Process LLM events and update store
-    const unsubMessage = llmEvents$.message.subscribe(
-      (event: LLMMessageEvent) => {
-        if (!event.conversation_id || !event.message) return;
-
-        const conv = llmStore.getOrCreate(event.conversation_id);
-        const messageId = event.id;
-
-        // Add or update message
-        const messageIndex = conv.messages.findIndex((m) => m.id === messageId);
-        if (messageIndex >= 0) {
-          // Update existing
-          const msg = conv.messages[messageIndex];
-          msg.role = event.message.role || "unknown";
-
-          // 只在有新内容时才更新 content，避免覆盖通过 llm_token 积累的内容
-          const newContent = Array.isArray(event.message.content)
-            ? event.message.content
-            : typeof event.message.content === "string"
-              ? [event.message.content]
-              : [];
-          // 只有当新内容非空时才更新
-          if (
-            newContent.length > 0 &&
-            newContent.some((c) => c && c.trim() !== "")
-          ) {
-            msg.content = newContent;
-          }
-
-          // 只在有新 tool_calls 时才更新，避免覆盖通过 llm_token 积累的内容
-          if (event.message.tool_calls && event.message.tool_calls.length > 0) {
-            msg.tool_calls = event.message.tool_calls;
-          }
-          msg.tokens = event.token_count;
-          msg.timestamp = new Date(event.timestamp).getTime();
-          // 只在有新 system 时才更新
-          if (event.message.system && event.message.system.length > 0) {
-            msg.system_prompts = event.message.system;
-          }
-          // 只在有新 tools 时才更新
-          if (event.message.tools && event.message.tools.length > 0) {
-            msg.tools = event.message.tools;
-          }
-          // 只在有新 tool_results 时才更新
-          if (
-            event.message.tool_results &&
-            event.message.tool_results.length > 0
-          ) {
-            msg.tool_results = event.message.tool_results;
-          }
-          // 只在有新 thinking 时才更新
-          if (event.message.thinking && event.message.thinking.trim() !== "") {
-            msg.thinking = event.message.thinking;
-          }
-        } else {
-          // Add new
-          conv.messages.push({
-            id: messageId,
-            role: event.message.role || "unknown",
-            content: Array.isArray(event.message.content)
-              ? event.message.content
-              : typeof event.message.content === "string"
-                ? [event.message.content]
-                : [],
-            tool_calls: event.message.tool_calls,
-            tool_results: event.message.tool_results,
-            tokens: event.token_count,
-            timestamp: new Date(event.timestamp).getTime(),
-            system_prompts: event.message.system,
-            tools: event.message.tools,
-            thinking: event.message.thinking || "",
-            streaming_tool_calls: [],
-          });
-        }
-
-        llmStore.updateConversation(event.conversation_id, {
-          messages: [...conv.messages],
-          model: event.model || conv.model,
-          total_tokens: event.total_tokens || conv.total_tokens,
-        });
+    llmConnection.connect(
+      "/api/llm/conversation/sse",
+      {
+        llm_message: (data: unknown) =>
+          llmStore.handleMessage(data as LLMMessageEvent),
+        llm_token: (data: unknown) =>
+          llmStore.handleToken(data as LLMTokenEvent),
+        conversation: (data: unknown) =>
+          llmStore.handleConversationUpdate(data as ConversationUpdateEvent),
+      },
+      (connected, error) => {
+        setIsLLMConnected(connected);
+        setLLMError(error);
       },
     );
 
-    const unsubToken = llmEvents$.token.subscribe((event: LLMTokenEvent) => {
-      if (!event.conversation_id) return;
-
-      const conv = llmStore.getConversation(event.conversation_id);
-      if (!conv) return;
-
-      const messageId = event.id;
-      let messageIndex = conv.messages.findIndex((m) => m.id === messageId);
-      let lastMessage = messageIndex >= 0 ? conv.messages[messageIndex] : null;
-
-      if (!lastMessage) {
-        lastMessage = {
-          id: messageId,
-          role: "assistant",
-          content: [""],
-          thinking: "",
-          streaming_tool_calls: [],
-          timestamp: Date.now(),
-        };
-        conv.messages.push(lastMessage);
-        messageIndex = conv.messages.length - 1;
-      }
-
-      if (event.is_complete) {
-        // Finalize
-        if (
-          lastMessage.streaming_tool_calls &&
-          lastMessage.streaming_tool_calls.length > 0
-        ) {
-          lastMessage.tool_calls = lastMessage.streaming_tool_calls
-            .filter((tc) => tc.id && tc.name)
-            .map((tc) => ({
-              id: tc.id!,
-              type: "function" as const,
-              function: { name: tc.name!, arguments: tc.arguments },
-            }));
-          lastMessage.streaming_tool_calls = undefined;
-        }
-        lastMessage.is_streaming = false;
-        llmStore.updateConversation(event.conversation_id, {
-          status: "complete",
-          messages: [...conv.messages],
-        });
-      } else {
-        // Tool call
-        if (event.tool_name || event.tool_data || event.tool_id) {
-          if (!lastMessage.streaming_tool_calls) {
-            lastMessage.streaming_tool_calls = [];
-          }
-          let currentTool = event.tool_id
-            ? lastMessage.streaming_tool_calls.find(
-                (tc) => tc.id === event.tool_id,
-              )
-            : lastMessage.streaming_tool_calls[
-                lastMessage.streaming_tool_calls.length - 1
-              ];
-
-          if (!currentTool && (event.tool_name || event.tool_id)) {
-            currentTool = {
-              id: event.tool_id || `temp_${Date.now()}`,
-              name: event.tool_name,
-              arguments: "",
-            };
-            lastMessage.streaming_tool_calls.push(currentTool);
-          }
-          if (event.tool_name && currentTool && !currentTool.name) {
-            currentTool.name = event.tool_name;
-          }
-          if (event.tool_data && currentTool) {
-            currentTool.arguments =
-              (currentTool.arguments || "") + event.tool_data;
-          }
-        } else {
-          // Text delta - 创建新的 content 数组以确保 React 检测到变化
-          const lastIndex = lastMessage.content.length - 1;
-          const newContent = [...lastMessage.content];
-          if (lastIndex >= 0) {
-            newContent[lastIndex] = (newContent[lastIndex] || "") + event.delta;
-          } else {
-            newContent.push(event.delta);
-          }
-          lastMessage.content = newContent;
-        }
-
-        if (event.thinking) {
-          lastMessage.thinking = (lastMessage.thinking || "") + event.thinking;
-        }
-        lastMessage.is_streaming = true;
-
-        llmStore.updateConversation(event.conversation_id, {
-          messages: [...conv.messages],
-        });
-      }
-    });
-
-    const unsubConversation = llmEvents$.conversation.subscribe(
-      (event: ConversationUpdateEvent) => {
-        if (!event.conversation_id) return;
-        llmStore.updateConversation(event.conversation_id, {
-          status: event.status,
-          total_tokens: event.total_tokens,
-          message_count: event.message_count,
-          model: event.model,
-        });
-      },
-    );
-
-    // Update connection status
-    const checkConnection = setInterval(() => {
-      setIsLLMConnected(llmConnection.getConnectionStatus());
-    }, 1000);
-
-    return () => {
-      clearInterval(checkConnection);
-      unsubMessage();
-      unsubToken();
-      unsubConversation();
-      llmConnection.disconnect();
-    };
-  }, [llmConnection, llmEvents$, llmStore]);
+    return () => llmConnection.disconnect();
+  }, [llmConnection, llmStore]);
 
   const value: SSEContextType = {
-    trafficEvents$,
     trafficAllEvents$,
     clearTraffic,
-    llmEvents$,
+    reconnectTraffic,
     llmConversations$,
-    llmCurrentId$,
     clearLLM,
+    reconnectLLM,
     isTrafficConnected,
+    trafficError,
     isLLMConnected,
+    llmError,
   };
 
   return <SSEContext.Provider value={value}>{children}</SSEContext.Provider>;

@@ -98,7 +98,7 @@ export function TrafficItem({ event, bodyExpanded }: TrafficItemProps) {
   const { request, response } = event;
   const hasReq = request !== undefined;
   const hasResp = response !== undefined;
-  const complete = event.direction === 'complete' || (hasReq && hasResp);
+  const complete = hasReq && hasResp;
 
   const toggleExpanded = useCallback(() => {
     setExpanded(prev => !prev);

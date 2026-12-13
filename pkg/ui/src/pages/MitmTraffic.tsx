@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { useTraffic } from '../hooks/useTraffic';
 import { TrafficEvent } from '../contexts/SSEContext';
 import { TrafficHeader, TrafficControls, TrafficItem } from '../components/mitm';
@@ -18,16 +18,12 @@ function MitmTraffic() {
     setCollapseVer(v => v + 1);
   }, []);
 
-  const connectedClients = useMemo(() => {
-    return events.length > 0 ? '1' : '0';
-  }, [events.length]);
-
   return (
     <div className="tab-section flex-1 min-h-0 flex flex-col">
       <TrafficHeader
         isConnected={isConnected}
         error={error}
-        clientCount={parseInt(connectedClients, 10)}
+        eventCount={events.length}
         onCollapseBodies={handleCollapseBodies}
         onClear={clear}
         onReconnect={reconnect}

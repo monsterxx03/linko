@@ -3,11 +3,8 @@ export function formatTime(ts?: number): string {
   return new Date(ts).toLocaleTimeString();
 }
 
-export function isEmptyContent(content: string | string[]): boolean {
-  if (Array.isArray(content)) {
-    return content.length === 0 || content.every(c => !c.trim());
-  }
-  return !content.trim();
+export function isEmptyContent(content: string[]): boolean {
+  return content.length === 0 || content.every(c => !c.trim());
 }
 
 export function decodeForTagCheck(content: string): string {

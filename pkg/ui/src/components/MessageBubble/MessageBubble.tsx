@@ -10,7 +10,7 @@ import { SystemContent } from './SystemContent';
 
 export interface MessageBubbleProps {
   role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string | string[];
+  content: string[];
   isStreaming?: boolean;
   tokens?: number;
   tool_calls?: Array<{
@@ -104,8 +104,8 @@ export const MessageBubble = memo(function MessageBubble({
   const isUser = role === 'user';
   const isAssistant = role === 'assistant';
 
-  const config = ROLE_CONFIG[role];
-  const roleIcon = ROLE_ICONS[role];
+  const config = ROLE_CONFIG[role] ?? ROLE_CONFIG.assistant;
+  const roleIcon = ROLE_ICONS[role] ?? ROLE_ICONS.assistant;
 
   const shouldShowContent = !(
     isUser &&
@@ -123,29 +123,21 @@ export const MessageBubble = memo(function MessageBubble({
 
   const renderContent = () => {
     if (role === 'system') {
-      return (
-        <SystemContent
-          content={Array.isArray(content) ? content : [String(content)]}
-        />
-      );
+      return <SystemContent content={content} />;
     }
 
-    if (Array.isArray(content)) {
-      return (
-        <div className="space-y-2">
-          {content.map((c, i) => (
-            <div
-              key={i}
-              className="pb-2 border-b border-slate-200 last:border-0 last:pb-0"
-            >
-              <CollapsibleContent content={c} index={i} />
-            </div>
-          ))}
-        </div>
-      );
-    }
-
-    return <CollapsibleContent content={content} index={0} />;
+    return (
+      <div className="space-y-2">
+        {content.map((c, i) => (
+          <div
+            key={i}
+            className="pb-2 border-b border-slate-200 last:border-0 last:pb-0"
+          >
+            <CollapsibleContent content={c} index={i} />
+          </div>
+        ))}
+      </div>
+    );
   };
 
   return (

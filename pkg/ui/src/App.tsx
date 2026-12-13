@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import MitmTraffic from './pages/MitmTraffic';
 import Conversations from './pages/Conversations';
-import { SSEProvider } from './contexts/SSEContext';
+import { SSEProvider, useSSEContext } from './contexts/SSEContext';
 
 type Tab = 'mitm' | 'conversations';
 
@@ -12,8 +12,9 @@ function getTabFromHash(): Tab {
   return TAB_VALUES.includes(hash as Tab) ? (hash as Tab) : 'mitm';
 }
 
-function App() {
+function AppContent() {
   const [activeTab, setActiveTab] = useState<Tab>(getTabFromHash);
+  const { isTrafficConnected, isLLMConnected } = useSSEContext();
 
   // 从 URL hash 同步状态
   useEffect(() => {
@@ -29,9 +30,10 @@ function App() {
     window.location.hash = tab;
   };
 
+  const isCurrentConnected = activeTab === 'mitm' ? isTrafficConnected : isLLMConnected;
+
   return (
-    <SSEProvider>
-      <div className="h-screen bg-bg-50 flex flex-col overflow-hidden">
+    <div className="h-screen bg-bg-50 flex flex-col overflow-hidden">
       {/* Header */}
       <header className="bg-white border-b border-bg-200 flex-shrink-0 z-10">
         <div className="w-full px-6 py-4">
@@ -78,8 +80,12 @@ function App() {
               </ul>
               <span className="w-px h-6 bg-bg-200" />
               <div className="flex items-center gap-2 text-sm text-bg-600">
-                <div className="w-2 h-2 rounded-full bg-emerald-500" />
-                <span>Connected</span>
+                <div
+                  className={`w-2 h-2 rounded-full ${
+                    isCurrentConnected ? 'bg-emerald-500' : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+                <span>{isCurrentConnected ? 'Connected' : 'Connecting...'}</span>
               </div>
             </div>
           </div>
@@ -108,6 +114,13 @@ function App() {
         </div>
       </footer>
     </div>
+  );
+}
+
+function App() {
+  return (
+    <SSEProvider>
+      <AppContent />
     </SSEProvider>
   );
 }
