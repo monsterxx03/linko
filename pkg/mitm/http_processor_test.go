@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
 )
@@ -955,5 +956,24 @@ func TestHTTPProcessor_DecompressGzip_PartialEmptyReturnsFallback(t *testing.T) 
 	}
 	if !bytes.Equal(out, partial) {
 		t.Fatalf("expected fallback to raw bytes, got %x", out)
+	}
+}
+
+func TestHTTPProcessor_TruncateBody_UTF8Safe(t *testing.T) {
+	logger := slog.Default()
+	processor := NewHTTPProcessor(logger, 7) // 7 bytes cuts mid-rune inside 3-byte Chinese chars
+
+	body := "你好世界" // 12 bytes (3 bytes per rune)
+	req := fmt.Sprintf("POST /chat HTTP/1.1\r\nHost: example.com\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+
+	_, msg, complete, err := processor.ProcessRequest([]byte(req), "req-utf8-trunc")
+	if err != nil || !complete || msg == nil {
+		t.Fatalf("ProcessRequest failed: msg=%v complete=%v err=%v", msg, complete, err)
+	}
+	if !utf8.Valid(msg.Body) {
+		t.Fatalf("truncated body is invalid UTF-8: %x", msg.Body)
+	}
+	if string(msg.Body) != "你好" {
+		t.Fatalf("truncated body = %q, want %q", string(msg.Body), "你好")
 	}
 }

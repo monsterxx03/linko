@@ -313,3 +313,60 @@ func TestHandleConnection_ClientHandshakeTimeout(t *testing.T) {
 		t.Fatal("HandleConnection hung without timing out")
 	}
 }
+
+type splitMethodInspector struct {
+	*BaseInspector
+	requestIDs []string
+	payloads   []string
+}
+
+func (s *splitMethodInspector) Inspect(_ Direction, data []byte, _ string, _, requestID string) ([]byte, error) {
+	s.requestIDs = append(s.requestIDs, requestID)
+	s.payloads = append(s.payloads, string(data))
+	return data, nil
+}
+
+func TestInspectReader_SplitHTTPMethodPrefix(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	chain := NewInspectorChain()
+	rec := &splitMethodInspector{BaseInspector: NewBaseInspector("rec", "")}
+	chain.Add(rec)
+
+	chunks := [][]byte{
+		[]byte("GET /health HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+		[]byte("PO"),
+		[]byte("ST /v1/messages HTTP/1.1\r\nHost: a.com\r\nContent-Length: 2\r\n\r\n{}"),
+	}
+	ir := NewInspectReader(&splitChunksReader{chunks: chunks}, chain, "a.com", DirectionClientToServer, logger, NewRequestIDGenerator("c1"))
+	got, err := io.ReadAll(ir)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	wantAll := "GET /health HTTP/1.1\r\nHost: a.com\r\n\r\nPOST /v1/messages HTTP/1.1\r\nHost: a.com\r\nContent-Length: 2\r\n\r\n{}"
+	if string(got) != wantAll {
+		t.Fatalf("relayed bytes mismatch: got %q", string(got))
+	}
+	if len(rec.requestIDs) != 2 || rec.requestIDs[0] != "c1-1" || rec.requestIDs[1] != "c1-2" {
+		t.Fatalf("requestIDs = %v, want [c1-1 c1-2]", rec.requestIDs)
+	}
+	if !strings.HasPrefix(rec.payloads[1], "POST ") {
+		t.Fatalf("second inspected payload = %q, want prefix 'POST '", rec.payloads[1])
+	}
+}
+
+type splitChunksReader struct {
+	chunks [][]byte
+	idx    int
+}
+
+func (s *splitChunksReader) Read(p []byte) (int, error) {
+	if s.idx >= len(s.chunks) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.chunks[s.idx])
+	s.chunks[s.idx] = s.chunks[s.idx][n:]
+	if len(s.chunks[s.idx]) == 0 {
+		s.idx++
+	}
+	return n, nil
+}

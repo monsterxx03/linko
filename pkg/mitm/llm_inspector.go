@@ -137,6 +137,27 @@ func (l *LLMInspector) Inspect(direction Direction, data []byte, hostname string
 	return l.inspectResponse(data, hostname, requestID)
 }
 
+// InspectHTTP processes a pre-parsed HTTP message shared by InspectorChain.
+func (l *LLMInspector) InspectHTTP(direction Direction, _ []byte, httpMsg *HTTPMessage, complete bool, hostname, _, requestID string) (bool, error) {
+	if httpMsg == nil {
+		return false, nil
+	}
+	if direction == DirectionClientToServer {
+		if complete {
+			l.processCompleteRequest(httpMsg, requestID)
+		}
+		return false, nil
+	}
+	if httpMsg.IsSSE {
+		_, streamDone, err := l.processSSEStream(httpMsg, hostname, requestID, false)
+		return streamDone, err
+	}
+	if complete {
+		l.processCompleteResponse(httpMsg, hostname, requestID)
+	}
+	return false, nil
+}
+
 // inspectRequest processes client-to-server (request) traffic
 func (l *LLMInspector) inspectRequest(inputData []byte, requestID string) ([]byte, error) {
 	_, httpMsg, complete, err := l.httpProc.ProcessRequest(inputData, requestID)
@@ -213,7 +234,8 @@ func (l *LLMInspector) inspectResponse(inputData []byte, hostname string, reques
 	}
 
 	if httpMsg.IsSSE {
-		return l.processSSEStream(httpMsg, hostname, requestID)
+		out, _, err := l.processSSEStream(httpMsg, hostname, requestID, true)
+		return out, err
 	}
 
 	if complete {
@@ -225,10 +247,10 @@ func (l *LLMInspector) inspectResponse(inputData []byte, hostname string, reques
 }
 
 // processSSEStream processes streaming responses
-func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, requestID string) ([]byte, error) {
+func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, requestID string, clearHTTPProc bool) ([]byte, bool, error) {
 	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 || !httpMsg.HasDecodedBody() {
-		return bodyBytes, nil
+		return bodyBytes, false, nil
 	}
 
 	// Get the starting position for incremental parsing
@@ -239,14 +261,14 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 
 	// Skip if no new data
 	if startPos >= len(bodyBytes) {
-		return bodyBytes, nil
+		return bodyBytes, false, nil
 	}
 
 	// Only parse up to the last newline so an SSE line split across chunks is
 	// held back until its trailing newline arrives rather than skipped and lost.
 	lastNL := bytes.LastIndexByte(bodyBytes[startPos:], '\n')
 	if lastNL < 0 {
-		return bodyBytes, nil
+		return bodyBytes, false, nil
 	}
 	endPos := startPos + lastNL + 1
 
@@ -259,7 +281,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	// Try to find a provider using the hostname from the connection and cached path
 	provider := llm.FindProvider(hostname, path, bodyBytes[:endPos], l.logger)
 	if provider == nil {
-		return bodyBytes, nil
+		return bodyBytes, false, nil
 	}
 
 	// Parse SSE stream tokens incrementally
@@ -283,6 +305,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	// read and its arguments stream in later reads.
 	toolState := l.loadToolCalls(requestID)
 
+	streamDone := false
 	for _, delta := range deltas {
 		// Accumulate content
 		contentBuf.WriteString(delta.Text)
@@ -307,6 +330,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		l.publishEvent("llm_token", event)
 
 		if delta.IsComplete {
+			streamDone = true
 			toolCallsSlice := toolState.snapshot()
 
 			// Publish message event for streaming completion (使用相同 ID，前端会更新)
@@ -329,19 +353,25 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 			// Stream terminated cleanly: purge all per-request state
 			// immediately instead of waiting for the connection to close
 			// (keep-alive connections may serve many more requests).
-			l.accumulatedContent.Delete(requestID)
-			l.requestPaths.Delete(requestID)
-			l.conversationIDs.Delete(requestID)
-			l.processedBytes.Delete(requestID)
-			l.toolCalls.Delete(requestID)
-			l.httpProc.ClearPending(requestID)
+			l.clearRequestState(requestID)
+			if clearHTTPProc {
+				l.httpProc.ClearPending(requestID)
+			}
 		} else {
 			// 保存累积内容以便后续 chunk 使用
 			l.accumulatedContent.Store(requestID, contentBuf.String())
 		}
 	}
 
-	return bodyBytes, nil
+	return bodyBytes, streamDone, nil
+}
+
+func (l *LLMInspector) clearRequestState(requestID string) {
+	l.accumulatedContent.Delete(requestID)
+	l.requestPaths.Delete(requestID)
+	l.conversationIDs.Delete(requestID)
+	l.processedBytes.Delete(requestID)
+	l.toolCalls.Delete(requestID)
 }
 
 // OnConnectionClosed purges all per-connection state when a connection
@@ -370,6 +400,8 @@ func (l *LLMInspector) loadToolCalls(requestID string) *streamToolCalls {
 
 // processCompleteResponse processes regular JSON responses
 func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname string, requestID string) {
+	defer l.clearRequestState(requestID)
+
 	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 {
 		return
@@ -379,14 +411,7 @@ func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 	path := ""
 	if val, exists := l.requestPaths.Load(requestID); exists {
 		path = val.(string)
-		// 处理完响应后清理缓存
-		l.requestPaths.Delete(requestID)
 	}
-
-	// 清理 processedBytes（对于 SSE 流）
-	l.processedBytes.Delete(requestID)
-	// 清理累积内容缓存
-	l.accumulatedContent.Delete(requestID)
 
 	// Try to find a provider using the hostname from the connection and cached path
 	provider := llm.FindProvider(hostname, path, bodyBytes, l.logger)
@@ -415,8 +440,6 @@ func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 		)
 		l.publishLLMError(conversationID, requestID, resp.Error)
 		l.publishConversationUpdate(conversationID, "error", 0, 0, "")
-		// 清理缓存
-		l.conversationIDs.Delete(requestID)
 		return
 	}
 
@@ -447,13 +470,12 @@ func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 		"content_length", len(resp.Content),
 		"stop_reason", resp.StopReason,
 	)
-
-	// 清理 conversationIDs（对于非 SSE 响应）
-	l.conversationIDs.Delete(requestID)
 }
 
 // publishLLMError publishes an LLM API error event and a message with error content
 func (l *LLMInspector) publishLLMError(conversationID, requestID string, apiError *llm.APIError) {
+	defer l.clearRequestState(requestID)
+
 	if l.eventBus == nil {
 		return
 	}
@@ -483,10 +505,6 @@ func (l *LLMInspector) publishLLMError(conversationID, requestID string, apiErro
 		},
 	}
 	l.publishEvent("llm_message", errorMsgEvent)
-
-	// 清理缓存
-	l.conversationIDs.Delete(requestID)
-	l.processedBytes.Delete(requestID)
 }
 
 // publishEvent publishes an event to the event bus

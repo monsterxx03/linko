@@ -64,6 +64,11 @@ func NewManager(config ManagerConfig, logger *slog.Logger) (*Manager, error) {
 		return nil, fmt.Errorf("failed to create site certificate manager: %w", err)
 	}
 
+	maxBodySize := config.MaxBodySize
+	if maxBodySize == 0 {
+		maxBodySize = DefaultMaxBodySize
+	}
+
 	m := &Manager{
 		certManager:     certManager,
 		siteCertManager: siteCertManager,
@@ -74,10 +79,14 @@ func NewManager(config ManagerConfig, logger *slog.Logger) (*Manager, error) {
 		llmEventBus:     NewEventBus(logger, config.LLMEventHistorySize),
 	}
 
+	// Share one HTTPProcessor across inspectors so each HTTP message is
+	// framed and decompressed only once.
+	m.inspector.SetHTTPProcessor(NewHTTPProcessor(logger, maxBodySize))
+
 	// Add both inspectors - they publish to separate event buses
 	// SSEInspector must in the last
 	m.inspector.Add(NewLLMInspector(logger, m.llmEventBus, ""))
-	m.inspector.Add(NewSSEInspector(logger, m.eventBus, "", config.MaxBodySize))
+	m.inspector.Add(NewSSEInspector(logger, m.eventBus, "", maxBodySize))
 
 	return m, nil
 }

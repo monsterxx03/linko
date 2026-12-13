@@ -61,6 +61,27 @@ func (s *SSEInspector) Inspect(direction Direction, data []byte, hostname string
 	return s.inspectResponse(data, hostname, requestID)
 }
 
+// InspectHTTP processes a pre-parsed HTTP message shared by InspectorChain.
+func (s *SSEInspector) InspectHTTP(direction Direction, _ []byte, httpMsg *HTTPMessage, complete bool, hostname, _, requestID string) (bool, error) {
+	if httpMsg == nil {
+		return false, nil
+	}
+	if direction == DirectionClientToServer {
+		if complete {
+			s.cacheChunkedRequest(httpMsg, requestID)
+		}
+		return false, nil
+	}
+	if httpMsg.IsSSE {
+		_, err := s.processSSEStream(httpMsg, hostname, requestID, nil)
+		return false, err
+	}
+	if complete {
+		s.processCompleteResponse(httpMsg, hostname, requestID)
+	}
+	return false, nil
+}
+
 func (s *SSEInspector) inspectRequest(inputData []byte, requestID string) ([]byte, error) {
 	// Detect HTTP/2 requests (they use binary framing, not text-based method names)
 	if isHTTP2(inputData) {

@@ -192,6 +192,15 @@ class SharedSSEConnection {
   }
 }
 
+function scheduleCoalesced(fn: () => void): { cancel: () => void } {
+  if (typeof requestAnimationFrame === "function") {
+    const id = requestAnimationFrame(fn);
+    return { cancel: () => cancelAnimationFrame(id) };
+  }
+  const id = setTimeout(fn, 16);
+  return { cancel: () => clearTimeout(id) };
+}
+
 // Traffic event storage with observable
 class TrafficEventStore {
   private eventsMap: Map<string, TrafficEvent> = new Map();
@@ -199,6 +208,7 @@ class TrafficEventStore {
   private maxEvents: number;
   private singleEvent$: EventObservable<TrafficEvent>;
   private allEvents$: EventObservable<TrafficEvent[]>;
+  private pendingFlush: { cancel: () => void } | null = null;
 
   constructor(maxEvents: number = 2000) {
     this.maxEvents = maxEvents;
@@ -218,6 +228,14 @@ class TrafficEventStore {
     return this.order
       .map((id) => this.eventsMap.get(id))
       .filter((e): e is TrafficEvent => e !== undefined);
+  }
+
+  private scheduleFlush(): void {
+    if (this.pendingFlush) return;
+    this.pendingFlush = scheduleCoalesced(() => {
+      this.pendingFlush = null;
+      this.allEvents$.emit(this.getAll());
+    });
   }
 
   addEvent(event: TrafficEvent): void {
@@ -249,12 +267,16 @@ class TrafficEventStore {
       }
     }
 
-    // Emit to subscribers
+    // Emit to subscribers (batch full-list re-renders per frame)
     this.singleEvent$.emit(mergedEvent);
-    this.allEvents$.emit(this.getAll());
+    this.scheduleFlush();
   }
 
   clear(): void {
+    if (this.pendingFlush) {
+      this.pendingFlush.cancel();
+      this.pendingFlush = null;
+    }
     this.eventsMap.clear();
     this.order = [];
     this.allEvents$.emit([]);
@@ -303,6 +325,7 @@ class LLMConversationStore {
   private maxConversations: number;
   private observable: EventObservable<Conversation[]>;
   private currentId$: EventObservable<string | null>;
+  private pendingFlush: { cancel: () => void } | null = null;
 
   constructor(maxConversations: number = 50) {
     this.maxConversations = maxConversations;
@@ -345,6 +368,14 @@ class LLMConversationStore {
     return newConversation;
   }
 
+  private scheduleFlush(): void {
+    if (this.pendingFlush) return;
+    this.pendingFlush = scheduleCoalesced(() => {
+      this.pendingFlush = null;
+      this.observable.emit(this.getAll());
+    });
+  }
+
   updateConversation(
     conversationId: string,
     update: Partial<Conversation>,
@@ -352,7 +383,7 @@ class LLMConversationStore {
     const conv = this.getOrCreate(conversationId);
     const updatedConv = { ...conv, ...update, last_updated: Date.now() };
     this.conversationsMap.set(conversationId, updatedConv);
-    this.observable.emit(this.getAll());
+    this.scheduleFlush();
   }
 
   setCurrentId(id: string | null): void {
@@ -360,6 +391,10 @@ class LLMConversationStore {
   }
 
   clear(): void {
+    if (this.pendingFlush) {
+      this.pendingFlush.cancel();
+      this.pendingFlush = null;
+    }
     this.conversationsMap.clear();
     this.observable.emit([]);
     this.currentId$.emit(null);

@@ -1,6 +1,7 @@
 package mitm
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -8,8 +9,16 @@ import (
 	"sync"
 )
 
+// httpMessageInspector is an optional interface for inspectors that can consume
+// an HTTPMessage already parsed by InspectorChain's shared HTTPProcessor.
+type httpMessageInspector interface {
+	Inspector
+	InspectHTTP(direction Direction, rawData []byte, httpMsg *HTTPMessage, complete bool, hostname, connectionID, requestID string) (streamDone bool, err error)
+}
+
 type InspectorChain struct {
 	inspectors []Inspector
+	httpProc   HTTPProcessorInterface
 }
 
 func NewInspectorChain() *InspectorChain {
@@ -18,11 +27,21 @@ func NewInspectorChain() *InspectorChain {
 	}
 }
 
+// SetHTTPProcessor configures a shared HTTPProcessor so all httpMessageInspectors
+// in the chain reuse a single HTTP parse and decompression pass.
+func (c *InspectorChain) SetHTTPProcessor(proc HTTPProcessorInterface) {
+	c.httpProc = proc
+}
+
 func (c *InspectorChain) Add(inspector Inspector) {
 	c.inspectors = append(c.inspectors, inspector)
 }
 
 func (c *InspectorChain) Inspect(direction Direction, data []byte, hostname string, connectionID, requestID string) error {
+	if c.httpProc != nil && len(data) > 0 {
+		return c.inspectWithSharedHTTP(direction, data, hostname, connectionID, requestID)
+	}
+
 	errs := make([]error, 0)
 	for _, inspector := range c.inspectors {
 		_, err := inspector.Inspect(direction, data, hostname, connectionID, requestID)
@@ -30,6 +49,55 @@ func (c *InspectorChain) Inspect(direction Direction, data []byte, hostname stri
 			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
+}
+
+func (c *InspectorChain) inspectWithSharedHTTP(direction Direction, data []byte, hostname string, connectionID, requestID string) error {
+	var (
+		resultData []byte
+		httpMsg    *HTTPMessage
+		complete   bool
+		err        error
+	)
+
+	if direction == DirectionClientToServer {
+		if isHTTP2(data) {
+			return nil
+		}
+		resultData, httpMsg, complete, err = c.httpProc.ProcessRequest(data, requestID)
+	} else {
+		resultData, httpMsg, complete, err = c.httpProc.ProcessResponse(data, requestID)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	errs := make([]error, 0)
+	anyStreamDone := false
+	for _, inspector := range c.inspectors {
+		if hi, ok := inspector.(httpMessageInspector); ok {
+			if httpMsg == nil {
+				continue
+			}
+			done, iErr := hi.InspectHTTP(direction, resultData, httpMsg, complete, hostname, connectionID, requestID)
+			if done {
+				anyStreamDone = true
+			}
+			if iErr != nil {
+				errs = append(errs, iErr)
+			}
+			continue
+		}
+		if _, iErr := inspector.Inspect(direction, data, hostname, connectionID, requestID); iErr != nil {
+			errs = append(errs, iErr)
+		}
+	}
+
+	if complete || anyStreamDone {
+		c.httpProc.ClearPending(requestID)
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -56,6 +124,9 @@ func (c *InspectorChain) NotifyConnectionClosed(connectionID string) {
 		if listener, ok := inspector.(connectionCloseListener); ok {
 			listener.OnConnectionClosed(connectionID)
 		}
+	}
+	if c.httpProc != nil {
+		c.httpProc.ClearPendingByPrefix(connectionID + "-")
 	}
 }
 
@@ -95,24 +166,23 @@ func (g *RequestIDGenerator) ConnectionID() string {
 }
 
 type InspectReader struct {
-	r                 io.Reader
-	inspector         *InspectorChain
-	hostname          string
-	direction         Direction
-	logger            *slog.Logger
-	idGenerator       *RequestIDGenerator
-	pendingRequestIDs map[string]struct{} // Track request IDs for pending requests
+	r           io.Reader
+	inspector   *InspectorChain
+	hostname    string
+	direction   Direction
+	logger      *slog.Logger
+	idGenerator *RequestIDGenerator
+	methodBuf   []byte // holds tiny (<8B) split HTTP method prefix for inspection only
 }
 
 func NewInspectReader(r io.Reader, inspector *InspectorChain, hostname string, direction Direction, logger *slog.Logger, idGenerator *RequestIDGenerator) *InspectReader {
 	return &InspectReader{
-		r:                 r,
-		inspector:         inspector,
-		hostname:          hostname,
-		direction:         direction,
-		logger:            logger,
-		idGenerator:       idGenerator,
-		pendingRequestIDs: make(map[string]struct{}),
+		r:           r,
+		inspector:   inspector,
+		hostname:    hostname,
+		direction:   direction,
+		logger:      logger,
+		idGenerator: idGenerator,
 	}
 }
 
@@ -122,15 +192,45 @@ func (ir *InspectReader) Read(p []byte) (n int, err error) {
 		data := make([]byte, n)
 		copy(data, p[:n])
 
-		// Determine request ID based on data direction and content
-		requestID := ir.determineRequestID(data)
-
-		err := ir.inspector.Inspect(ir.direction, data, ir.hostname, ir.idGenerator.ConnectionID(), requestID)
-		if err != nil {
-			ir.logger.Warn("inspect error", "error", err)
+		if ir.direction == DirectionClientToServer {
+			ir.inspectClientData(data)
+		} else {
+			requestID := ir.idGenerator.Current()
+			if iErr := ir.inspector.Inspect(ir.direction, data, ir.hostname, ir.idGenerator.ConnectionID(), requestID); iErr != nil {
+				ir.logger.Warn("inspect error", "error", iErr)
+			}
 		}
 	}
+	if err != nil && len(ir.methodBuf) > 0 && ir.direction == DirectionClientToServer {
+		// Flush any buffered method prefix on EOF/error.
+		if iErr := ir.inspector.Inspect(ir.direction, ir.methodBuf, ir.hostname, ir.idGenerator.ConnectionID(), ir.idGenerator.Current()); iErr != nil {
+			ir.logger.Warn("inspect error", "error", iErr)
+		}
+		ir.methodBuf = nil
+	}
 	return n, err
+}
+
+func (ir *InspectReader) inspectClientData(data []byte) {
+	if len(ir.methodBuf) > 0 {
+		combined := make([]byte, len(ir.methodBuf)+len(data))
+		copy(combined, ir.methodBuf)
+		copy(combined[len(ir.methodBuf):], data)
+		data = combined
+		ir.methodBuf = nil
+	}
+
+	// If this tiny read is a strict prefix of an HTTP method (e.g. "PO" before
+	// "ST /..."), buffer it briefly for inspection without delaying the relay.
+	if len(data) < 8 && couldBeHTTPPrefix(data) && !isHTTPPrefix(data) {
+		ir.methodBuf = append([]byte(nil), data...)
+		return
+	}
+
+	requestID := ir.determineRequestID(data)
+	if iErr := ir.inspector.Inspect(ir.direction, data, ir.hostname, ir.idGenerator.ConnectionID(), requestID); iErr != nil {
+		ir.logger.Warn("inspect error", "error", iErr)
+	}
 }
 
 // determineRequestID returns the appropriate request ID for the current data
@@ -144,7 +244,7 @@ func (ir *InspectReader) determineRequestID(data []byte) string {
 	// For request data (client->server):
 	// Only generate a new request ID when detecting a new HTTP request starts
 	// Otherwise, continue using the current request ID
-	if isHTTPPrefix(data) {
+	if isHTTPPrefix(data) || bytes.HasPrefix(data, []byte("PRI ")) {
 		return ir.idGenerator.Next()
 	}
 	return ir.idGenerator.Current()

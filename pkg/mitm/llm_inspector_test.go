@@ -789,3 +789,96 @@ func TestLLMInspector_SSE_Gzip_PartialHeaderDoesNotAdvanceProcessedBytes(t *test
 	}
 	assertLLMStateCleared(t, inspector, requestID)
 }
+
+func TestLLMInspector_ErrorAndNonLLMResponseClearState(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 20)
+	inspector := NewLLMInspector(logger, eventBus, "")
+
+	// 1. Anthropic API error response clears all per-request state.
+	const errReqID = "conn-err-1"
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", "conn-err", errReqID); err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	errBody := `{"type":"error","error":{"type":"rate_limit_error","message":"too many requests"}}`
+	errResp := fmt.Sprintf("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(errBody), errBody)
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(errResp), "api.anthropic.com", "conn-err", errReqID); err != nil {
+		t.Fatalf("error response failed: %v", err)
+	}
+	assertLLMStateCleared(t, inspector, errReqID)
+
+	// 2. Non-LLM response clears cached requestPaths/conversationIDs immediately.
+	const nonLLMReqID = "conn-other-1"
+	otherReq := "POST /v1/messages HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(otherReq), "example.com", "conn-other", nonLLMReqID); err != nil {
+		t.Fatalf("non-llm request failed: %v", err)
+	}
+	otherResp := "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok"
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(otherResp), "example.com", "conn-other", nonLLMReqID); err != nil {
+		t.Fatalf("non-llm response failed: %v", err)
+	}
+	assertLLMStateCleared(t, inspector, nonLLMReqID)
+}
+
+func TestInspectorChain_SharedHTTPProcessorParsesOnce(t *testing.T) {
+	logger := slog.Default()
+	trafficBus := NewEventBus(logger, 20)
+	llmBus := NewEventBus(logger, 20)
+
+	sharedProc := NewHTTPProcessor(logger, DefaultMaxBodySize)
+	llmInsp := NewLLMInspector(logger, llmBus, "")
+	sseInsp := NewSSEInspector(logger, trafficBus, "", DefaultMaxBodySize)
+
+	chain := NewInspectorChain()
+	chain.SetHTTPProcessor(sharedProc)
+	chain.Add(llmInsp)
+	chain.Add(sseInsp)
+
+	llmSub := llmBus.SubscribeWithName("test-shared-llm")
+	defer llmBus.Unsubscribe(llmSub)
+	trafficSub := trafficBus.SubscribeWithName("test-shared-traffic")
+	defer trafficBus.Unsubscribe(trafficSub)
+
+	const connID = "conn-shared"
+	const requestID = connID + "-1"
+
+	if err := chain.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect request failed: %v", err)
+	}
+	chunk1 := sseResponseHeaders +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Shared\"}}\n\n"
+	chunk2 := "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+
+	if err := chain.Inspect(DirectionServerToClient, []byte(chunk1), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect chunk1 failed: %v", err)
+	}
+	if err := chain.Inspect(DirectionServerToClient, []byte(chunk2), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect chunk2 failed: %v", err)
+	}
+
+	_, msgs := decodeLLMEvents(t, llmSub)
+	if len(msgs) != 1 || msgs[0].Message.Content[0] != "Shared" {
+		t.Fatalf("LLM messages = %+v, want 'Shared'", msgs)
+	}
+	select {
+	case ev := <-trafficSub.Channel:
+		if ev.Event == nil || ev.Event.Request == nil {
+			t.Fatalf("expected traffic event with request, got %+v", ev)
+		}
+	default:
+		t.Fatal("expected traffic event on trafficBus")
+	}
+
+	// Individual inspectors' private HTTPProcessors must remain untouched.
+	if _, ok := llmInsp.httpProc.GetPendingMessage(requestID); ok {
+		t.Error("llmInsp.httpProc should not be populated when chain shares HTTPProcessor")
+	}
+	if _, ok := sseInsp.httpProc.GetPendingMessage(requestID); ok {
+		t.Error("sseInsp.httpProc should not be populated when chain shares HTTPProcessor")
+	}
+	// Shared HTTPProcessor must be cleared as soon as the LLM stream completes.
+	if _, ok := sharedProc.GetPendingMessage(requestID); ok {
+		t.Error("sharedProc pending entry was not cleared on stream completion")
+	}
+	assertLLMStateCleared(t, llmInsp, requestID)
+}

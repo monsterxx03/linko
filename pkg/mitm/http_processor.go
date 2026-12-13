@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 type pendingHTTPRequest struct {
@@ -482,11 +483,20 @@ func (p *HTTPProcessor) buildResponseMessage(data []byte) *HTTPMessage {
 }
 
 func (p *HTTPProcessor) truncateBody(body []byte) []byte {
-	bodyStr := string(body)
-	if p.maxBodySize > 0 && len(bodyStr) > int(p.maxBodySize) {
-		return []byte(bodyStr[:p.maxBodySize])
+	if p.maxBodySize <= 0 || len(body) <= int(p.maxBodySize) {
+		return body
 	}
-	return body
+	limit := int(p.maxBodySize)
+	if !utf8.RuneStart(body[limit]) {
+		orig := limit
+		for step := 0; step < 3 && limit > 0 && !utf8.RuneStart(body[limit]); step++ {
+			limit--
+		}
+		if r, size := utf8.DecodeRune(body[limit:]); r == utf8.RuneError || limit+size <= orig {
+			limit = orig
+		}
+	}
+	return body[:limit]
 }
 
 func extractHeaders(header http.Header) map[string]string {
