@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -146,9 +147,7 @@ func (p *HTTPProcessor) ProcessRequest(inputData []byte, requestID string) ([]by
 		}
 		pending.headers = make([]byte, idx+4)
 		copy(pending.headers, pending.data[:idx+4])
-		pending.contentLength = p.parseContentLength(pending.headers, false)
-		// Detect WebSocket request
-		pending.isWebSocket = p.detectWebSocket(pending.headers)
+		pending.contentLength, pending.isWebSocket = parseRequestHeaderMeta(pending.headers)
 		if pending.isWebSocket {
 			p.logger.Warn("websocket request detected, not support", "request_id", requestID)
 		}
@@ -214,32 +213,38 @@ func (p *HTTPProcessor) ProcessResponse(inputData []byte, requestID string) ([]b
 
 	pending.data = append(pending.data, inputData...)
 
+	headersJustParsed := false
 	if pending.headers == nil {
 		idx := bytes.Index(pending.data, []byte("\r\n\r\n"))
 		if idx < 0 {
 			return inputData, nil, false, nil
 		}
+		headersJustParsed = true
 		pending.headers = make([]byte, idx+4)
 		copy(pending.headers, pending.data[:idx+4])
-		pending.contentLength = p.parseContentLength(pending.headers, true)
-		pending.isSSE = p.detectSSE(pending.headers)
+		var resp *http.Response
+		pending.contentLength, pending.isSSE, resp = parseResponseHeaderMeta(pending.headers)
+		if pending.isSSE && resp != nil {
+			pending.sseState = newPendingSSEStateFromResp(resp, pending.data[len(pending.headers):])
+			_ = resp.Body.Close()
+		} else if resp != nil {
+			_ = resp.Body.Close()
+		}
 	}
-
-	headerLen := len(pending.headers)
 
 	// For SSE responses, unframe only newly arrived bytes incrementally and
 	// return accumulated raw HTTP bytes for passthrough compatibility.
 	if pending.isSSE {
 		if pending.sseState == nil {
-			pending.sseState = newPendingSSEState(pending.headers, pending.data[headerLen:])
-		} else {
-			pending.sseState.appendRawInput(inputData)
-		}
-		if pending.sseState == nil {
 			return pending.data, nil, false, nil
+		}
+		if !headersJustParsed {
+			pending.sseState.appendRawInput(inputData)
 		}
 		return pending.data, pending.sseState.snapshotMsg(p.logger), false, nil
 	}
+
+	headerLen := len(pending.headers)
 
 	switch pending.contentLength {
 	case 0:
@@ -339,54 +344,38 @@ func (p *HTTPProcessor) loadOrCreatePendingResponse(requestID string) *pendingHT
 	return pending
 }
 
-func (p *HTTPProcessor) parseContentLength(headerData []byte, isResponse bool) int64 {
-	reader := bytes.NewReader(headerData)
-
-	if isResponse {
-		resp, err := http.ReadResponse(bufio.NewReader(reader), nil)
-		if err != nil {
-			return 0
-		}
-		defer resp.Body.Close()
-
-		if resp.Header.Get("Transfer-Encoding") == "chunked" {
-			return -1
-		}
-		return resp.ContentLength
-	}
-
-	req, err := http.ReadRequest(bufio.NewReader(reader))
+func parseRequestHeaderMeta(headerData []byte) (contentLength int64, isWebSocket bool) {
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(headerData)))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer req.Body.Close()
 
-	if req.Header.Get("Transfer-Encoding") == "chunked" {
-		return -1
+	if slices.Contains(req.TransferEncoding, "chunked") ||
+		strings.Contains(strings.ToLower(req.Header.Get("Transfer-Encoding")), "chunked") {
+		contentLength = -1
+	} else {
+		contentLength = req.ContentLength
 	}
-	return req.ContentLength
-}
-
-func (p *HTTPProcessor) detectSSE(headerData []byte) bool {
-	reader := bytes.NewReader(headerData)
-	resp, err := http.ReadResponse(bufio.NewReader(reader), nil)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
-}
-
-func (p *HTTPProcessor) detectWebSocket(headerData []byte) bool {
-	reader := bytes.NewReader(headerData)
-	req, err := http.ReadRequest(bufio.NewReader(reader))
-	if err != nil {
-		return false
-	}
-	defer req.Body.Close()
 	upgrade := strings.ToLower(req.Header.Get("Upgrade"))
 	connection := strings.ToLower(req.Header.Get("Connection"))
-	return upgrade == "websocket" && strings.Contains(connection, "upgrade")
+	return contentLength, upgrade == "websocket" && strings.Contains(connection, "upgrade")
+}
+
+func parseResponseHeaderMeta(headerData []byte) (contentLength int64, isSSE bool, resp *http.Response) {
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(headerData)), nil)
+	if err != nil {
+		return 0, false, nil
+	}
+
+	if slices.Contains(resp.TransferEncoding, "chunked") ||
+		strings.Contains(strings.ToLower(resp.Header.Get("Transfer-Encoding")), "chunked") {
+		contentLength = -1
+	} else {
+		contentLength = resp.ContentLength
+	}
+	isSSE = strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	return contentLength, isSSE, resp
 }
 
 func (p *HTTPProcessor) buildRequestMessage(data []byte) *HTTPMessage {

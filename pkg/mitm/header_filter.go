@@ -232,31 +232,6 @@ func (f *requestEncodingFilter) processInput() {
 	}
 }
 
-var httpRequestMethods = [][]byte{
-	[]byte("GET "),
-	[]byte("POST "),
-	[]byte("HEAD "),
-	[]byte("PUT "),
-	[]byte("DELETE "),
-	[]byte("PATCH "),
-	[]byte("OPTIONS "),
-	[]byte("CONNECT "),
-	[]byte("TRACE "),
-}
-
-func couldBeHTTPPrefix(data []byte) bool {
-	for _, m := range httpRequestMethods {
-		if len(data) <= len(m) {
-			if bytes.HasPrefix(m, data) {
-				return true
-			}
-		} else if bytes.HasPrefix(data, m) {
-			return true
-		}
-	}
-	return false
-}
-
 // rewriteRequestHeaders filters br/zstd from Accept-Encoding while preserving all
 // other headers verbatim. Returns (rewritten, nextState, contentLength, ok).
 func rewriteRequestHeaders(headerBlock []byte) ([]byte, filterState, int64, bool) {

@@ -16,7 +16,7 @@ type Model struct {
 	serverURL string
 
 	// Traffic events - protected by eventsMu
-	eventsMu       sync.RWMutex
+	eventsMu       *sync.RWMutex
 	events         []TrafficEvent
 	eventIndex     map[string]int // ID -> events index for O(1) lookup
 	filteredEvents []TrafficEvent
@@ -55,6 +55,7 @@ func NewModel(serverURL string) Model {
 
 	return Model{
 		serverURL:        serverURL,
+		eventsMu:         &sync.RWMutex{},
 		events:           make([]TrafficEvent, 0, MaxEvents),
 		eventIndex:       make(map[string]int, MaxEvents),
 		filteredEvents:   make([]TrafficEvent, 0, MaxEvents),

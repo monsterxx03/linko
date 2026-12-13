@@ -1,7 +1,6 @@
 package mitm
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"log/slog"
@@ -146,12 +145,10 @@ type pendingSSEState struct {
 	lastDecodedOK     bool
 }
 
-func newPendingSSEState(headerData []byte, initialBody []byte) *pendingSSEState {
-	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(headerData)), nil)
-	if err != nil {
+func newPendingSSEStateFromResp(resp *http.Response, initialBody []byte) *pendingSSEState {
+	if resp == nil {
 		return nil
 	}
-	defer resp.Body.Close()
 
 	hostname, path := "", ""
 	if resp.Request != nil && resp.Request.URL != nil {

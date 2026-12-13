@@ -2,7 +2,69 @@ package llm
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 )
+
+// extractHeaderConversationID extracts a conversation ID from known session
+// headers if present.
+func extractHeaderConversationID(hostname string, headers map[string]string) (string, bool) {
+	if sessionID, ok := headers["X-Tachi-Session-Id"]; ok && sessionID != "" {
+		return fmt.Sprintf("tachi-%s", sessionID), true
+	}
+	if hostname == "opencode.ai" {
+		if sessionID, ok := headers["X-Opencode-Session"]; ok && sessionID != "" {
+			return fmt.Sprintf("opencode-%s", sessionID), true
+		}
+	}
+	return "", false
+}
+
+// mergeTokenDelta folds newDelta into deltas by merging adjacent deltas of the
+// same kind (text, thinking, completion metadata, or tool arguments).
+func mergeTokenDelta(deltas []TokenDelta, newDelta TokenDelta, cumulativeUsage TokenUsage) []TokenDelta {
+	if newDelta.Usage == (TokenUsage{}) {
+		newDelta.Usage = cumulativeUsage
+	}
+
+	if len(deltas) == 0 {
+		return append(deltas, newDelta)
+	}
+
+	last := &deltas[len(deltas)-1]
+
+	if newDelta.Text != "" {
+		last.Text += newDelta.Text
+		return deltas
+	}
+
+	if newDelta.Thinking != "" {
+		last.Thinking += newDelta.Thinking
+		return deltas
+	}
+
+	if newDelta.IsComplete || newDelta.StopReason != "" {
+		last.IsComplete = newDelta.IsComplete
+		if newDelta.StopReason != "" {
+			last.StopReason = newDelta.StopReason
+		}
+		if newDelta.Usage != (TokenUsage{}) {
+			last.Usage = newDelta.Usage
+		}
+		return deltas
+	}
+
+	if newDelta.ToolData != "" && !last.IsComplete {
+		sameTool := (newDelta.ToolID == "" || newDelta.ToolID == last.ToolID) &&
+			(newDelta.ToolName == "" || newDelta.ToolName == last.ToolName)
+		if sameTool && !strings.HasSuffix(last.ToolData, newDelta.ToolData) {
+			last.ToolData += newDelta.ToolData
+			return deltas
+		}
+	}
+
+	return append(deltas, newDelta)
+}
 
 func extractToolResultContent(content any) string {
 	switch c := content.(type) {

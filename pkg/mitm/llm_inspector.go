@@ -2,6 +2,7 @@ package mitm
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -548,12 +549,18 @@ func generateEventID() string {
 	return hex.EncodeToString(hash[:8])
 }
 
-// randomString generates a random string of given length
+// randomString generates a cryptographically random alphanumeric string of length n.
 func randomString(n int) string {
 	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = letters[time.Now().UnixNano()%int64(len(letters))]
+	raw := make([]byte, n)
+	if _, err := rand.Read(raw); err != nil {
+		for i := range raw {
+			raw[i] = letters[int(time.Now().UnixNano()+int64(i))%len(letters)]
+		}
+		return string(raw)
 	}
-	return string(b)
+	for i := range raw {
+		raw[i] = letters[int(raw[i])%len(letters)]
+	}
+	return string(raw)
 }

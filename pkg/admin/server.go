@@ -174,7 +174,7 @@ func (s *AdminServer) handleEmbed() http.Handler {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-cache")
 		reader := bytes.NewReader(data)
-		http.ServeContent(w, r, "admin.html", time.Time{}, reader)
+		http.ServeContent(w, r, path, time.Time{}, reader)
 	})
 }
 
@@ -190,23 +190,22 @@ func (s *AdminServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *AdminServer) writeServiceUnavailable(w http.ResponseWriter, msg string) {
+func (s *AdminServer) writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusServiceUnavailable)
+	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(StatsResponse{
-		Code:    503,
+		Code:    status,
 		Message: msg,
 	})
 }
 
+func (s *AdminServer) writeServiceUnavailable(w http.ResponseWriter, msg string) {
+	s.writeJSONError(w, http.StatusServiceUnavailable, msg)
+}
+
 func (s *AdminServer) handleDNSStats(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		json.NewEncoder(w).Encode(StatsResponse{
-			Code:    405,
-			Message: "Method not allowed",
-		})
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
@@ -229,14 +228,9 @@ func (s *AdminServer) handleDNSStats(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
-func (s *AdminServer) handleDNSStatsClear(w http.ResponseWriter, r *http.Request) {
+func (s *AdminServer) handleDNSPostAction(w http.ResponseWriter, r *http.Request, action func()) {
 	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		json.NewEncoder(w).Encode(StatsResponse{
-			Code:    405,
-			Message: "Method not allowed",
-		})
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
@@ -245,154 +239,65 @@ func (s *AdminServer) handleDNSStatsClear(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	s.dnsServer.ClearStats()
-
-	response := StatsResponse{
-		Code:    0,
-		Message: "success",
-		Data:    nil,
-	}
+	action()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(response)
+	json.NewEncoder(w).Encode(StatsResponse{
+		Code:    0,
+		Message: "success",
+		Data:    nil,
+	})
+}
+
+func (s *AdminServer) handleDNSStatsClear(w http.ResponseWriter, r *http.Request) {
+	s.handleDNSPostAction(w, r, func() { s.dnsServer.ClearStats() })
 }
 
 func (s *AdminServer) handleDNSCacheClear(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		json.NewEncoder(w).Encode(StatsResponse{
-			Code:    405,
-			Message: "Method not allowed",
-		})
-		return
-	}
-
-	if s.dnsServer == nil {
-		s.writeServiceUnavailable(w, "DNS server not available")
-		return
-	}
-
-	s.dnsServer.ClearCache()
-
-	response := StatsResponse{
-		Code:    0,
-		Message: "success",
-		Data:    nil,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(response)
+	s.handleDNSPostAction(w, r, func() { s.dnsServer.ClearCache() })
 }
 
 // handleMITMTrafficSSE handles the SSE endpoint for MITM traffic
 func (s *AdminServer) handleMITMTrafficSSE(w http.ResponseWriter, r *http.Request) {
-	// Check if event bus is available
-	if s.eventBus == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-
-	// Set SSE headers
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-
-	// Get flusher for SSE
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	// Create subscriber
-	subscriber := s.eventBus.SubscribeWithName("mitm-traffic-sse")
-	defer s.eventBus.Unsubscribe(subscriber)
-
-	// Send welcome message
-	welcomeMsg := `event: welcome
-data: {"message":"Connected to MITM traffic stream"}
-
-`
-	w.Write([]byte(welcomeMsg))
-	flusher.Flush()
-
-	// Set up connection close handling using context
-	ctx := r.Context()
-
-	// Listen for events
-	for {
-		select {
-		case <-ctx.Done():
-			// Client closed connection or context cancelled
-			return
-		case published, ok := <-subscriber.Channel:
-			if !ok {
-				return
-			}
-			if published.Err != nil {
-				continue
-			}
-			// Format SSE message (payload was serialized once at publish time)
-			eventMsg := `event: ` + published.Name + `
-data: ` + string(published.Data) + `
-
-`
-			// Write event to response
-			_, err := w.Write([]byte(eventMsg))
-			if err != nil {
-				return
-			}
-			// Flush the data immediately to the client
-			flusher.Flush()
-		}
-	}
+	s.serveSSEStream(w, r, s.eventBus, "mitm-traffic-sse", "Connected to MITM traffic stream")
 }
 
 // handleLLMConversationSSE handles the SSE endpoint for LLM conversation events
 func (s *AdminServer) handleLLMConversationSSE(w http.ResponseWriter, r *http.Request) {
-	// Check if LLM event bus is available
-	if s.llmEventBus == nil {
+	s.serveSSEStream(w, r, s.llmEventBus, "llm-conversation-sse", "Connected to LLM conversation stream")
+}
+
+func (s *AdminServer) serveSSEStream(w http.ResponseWriter, r *http.Request, bus *mitm.EventBus, subscriberName, welcomeText string) {
+	if bus == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 
-	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	// Get flusher for SSE
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	// Create subscriber
-	subscriber := s.llmEventBus.SubscribeWithName("llm-conversation-sse")
-	defer s.llmEventBus.Unsubscribe(subscriber)
+	subscriber := bus.SubscribeWithName(subscriberName)
+	defer bus.Unsubscribe(subscriber)
 
-	// Send welcome message
-	welcomeMsg := `event: welcome
-data: {"message":"Connected to LLM conversation stream"}
-
-`
-	w.Write([]byte(welcomeMsg))
+	welcomeMsg := "event: welcome\ndata: {\"message\":\"" + welcomeText + "\"}\n\n"
+	if _, err := w.Write([]byte(welcomeMsg)); err != nil {
+		return
+	}
 	flusher.Flush()
 
-	// Set up connection close handling using context
 	ctx := r.Context()
-
-	// Listen for events
 	for {
 		select {
 		case <-ctx.Done():
-			// Client closed connection or context cancelled
 			return
 		case published, ok := <-subscriber.Channel:
 			if !ok {
@@ -401,18 +306,10 @@ data: {"message":"Connected to LLM conversation stream"}
 			if published.Err != nil {
 				continue
 			}
-			// Format SSE message (event name and payload were determined once
-			// at publish time by the bus serializer)
-			eventMsg := `event: ` + published.Name + `
-data: ` + string(published.Data) + `
-
-`
-			// Write event to response
-			_, err := w.Write([]byte(eventMsg))
-			if err != nil {
+			eventMsg := "event: " + published.Name + "\ndata: " + string(published.Data) + "\n\n"
+			if _, err := w.Write([]byte(eventMsg)); err != nil {
 				return
 			}
-			// Flush the data immediately to the client
 			flusher.Flush()
 		}
 	}

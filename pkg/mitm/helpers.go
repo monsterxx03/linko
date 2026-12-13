@@ -29,10 +29,34 @@ var readableAppTypes = []string{
 	"application/connect+proto",
 }
 
+var httpRequestMethods = [][]byte{
+	[]byte("GET "),
+	[]byte("POST "),
+	[]byte("HEAD "),
+	[]byte("PUT "),
+	[]byte("DELETE "),
+	[]byte("PATCH "),
+	[]byte("OPTIONS "),
+	[]byte("CONNECT "),
+	[]byte("TRACE "),
+}
+
 func isHTTPPrefix(data []byte) bool {
-	methods := []string{"GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "PATCH ", "OPTIONS ", "CONNECT ", "TRACE "}
-	for _, method := range methods {
-		if bytes.HasPrefix(data, []byte(method)) {
+	for _, method := range httpRequestMethods {
+		if bytes.HasPrefix(data, method) {
+			return true
+		}
+	}
+	return false
+}
+
+func couldBeHTTPPrefix(data []byte) bool {
+	for _, m := range httpRequestMethods {
+		if len(data) <= len(m) {
+			if bytes.HasPrefix(m, data) {
+				return true
+			}
+		} else if bytes.HasPrefix(data, m) {
 			return true
 		}
 	}

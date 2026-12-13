@@ -241,16 +241,8 @@ func (o openaiProvider) extractSystemPromptsFromReq(req *OpenAIRequest) []string
 
 // extractConversationID extracts conversation ID from request
 func (o openaiProvider) extractConversationID(hostname string, headers map[string]string, req *OpenAIRequest) string {
-	// 优先从 header x-tachi-session-id 获取会话 ID
-	if sessionID, ok := headers["X-Tachi-Session-Id"]; ok && sessionID != "" {
-		return fmt.Sprintf("tachi-%s", sessionID)
-	}
-
-	// 当 hostname 是 opencode.ai 时，优先从 header X-Opencode-Session 获取会话 ID
-	if hostname == "opencode.ai" {
-		if sessionID, ok := headers["X-Opencode-Session"]; ok && sessionID != "" {
-			return fmt.Sprintf("opencode-%s", sessionID)
-		}
+	if id, ok := extractHeaderConversationID(hostname, headers); ok {
+		return id
 	}
 
 	// 从 custom_id 获取会话 ID
@@ -321,57 +313,9 @@ func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 
 	var deltas []TokenDelta
 
-	// Helper function to merge deltas of the same type (similar to anthropic.go)
+	// Helper function to merge deltas of the same type
 	tryMergeDelta := func(newDelta TokenDelta) {
-		// Apply cumulative usage if new delta has no usage info
-		if newDelta.Usage == (TokenUsage{}) {
-			newDelta.Usage = cumulativeUsage
-		}
-
-		// First delta always gets appended
-		if len(deltas) == 0 {
-			deltas = append(deltas, newDelta)
-			return
-		}
-
-		last := &deltas[len(deltas)-1]
-
-		// 1. Merge text content
-		if newDelta.Text != "" {
-			last.Text += newDelta.Text
-			return
-		}
-
-		// 2. Merge reasoning content (for o1 model)
-		if newDelta.Thinking != "" {
-			last.Thinking += newDelta.Thinking
-			return
-		}
-
-		// 3. Merge completion info (stop_reason, usage) - updates last delta in place
-		if newDelta.IsComplete || newDelta.StopReason != "" {
-			last.IsComplete = newDelta.IsComplete
-			if newDelta.StopReason != "" {
-				last.StopReason = newDelta.StopReason
-			}
-			if newDelta.Usage != (TokenUsage{}) {
-				last.Usage = newDelta.Usage
-			}
-			return
-		}
-
-		// 4. Merge tool data
-		if newDelta.ToolData != "" && !last.IsComplete {
-			sameTool := (newDelta.ToolID == "" || newDelta.ToolID == last.ToolID) &&
-				(newDelta.ToolName == "" || newDelta.ToolName == last.ToolName)
-			if sameTool && !strings.HasSuffix(last.ToolData, newDelta.ToolData) {
-				last.ToolData += newDelta.ToolData
-				return
-			}
-		}
-
-		// No merge possible, append new delta
-		deltas = append(deltas, newDelta)
+		deltas = mergeTokenDelta(deltas, newDelta, cumulativeUsage)
 	}
 
 	for _, line := range lines {

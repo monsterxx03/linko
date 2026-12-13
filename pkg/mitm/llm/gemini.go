@@ -85,14 +85,9 @@ func (g geminiProvider) ParseFullRequest(hostname string, headers map[string]str
 	// First try standard Gemini format
 	var req GeminiRequest
 	if err := json.Unmarshal(body, &req); err == nil && len(req.Contents) > 0 {
-		// 优先从 header x-tachi-session-id 获取会话 ID
 		conversationID := "gemini-default"
-		if sessionID, ok := headers["X-Tachi-Session-Id"]; ok && sessionID != "" {
-			conversationID = fmt.Sprintf("tachi-%s", sessionID)
-		} else if hostname == "opencode.ai" {
-			if sessionID, ok := headers["X-Opencode-Session"]; ok && sessionID != "" {
-				conversationID = fmt.Sprintf("opencode-%s", sessionID)
-			}
+		if id, ok := extractHeaderConversationID(hostname, headers); ok {
+			conversationID = id
 		}
 		return &RequestInfo{
 			ConversationID: conversationID,
@@ -205,46 +200,7 @@ func (g geminiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 	var cumulativeUsage TokenUsage
 
 	tryMergeDelta := func(newDelta TokenDelta) {
-		if newDelta.Usage == (TokenUsage{}) {
-			newDelta.Usage = cumulativeUsage
-		}
-
-		if len(deltas) == 0 {
-			deltas = append(deltas, newDelta)
-			return
-		}
-
-		last := &deltas[len(deltas)-1]
-
-		// Merge text content
-		if newDelta.Text != "" {
-			last.Text += newDelta.Text
-			return
-		}
-
-		// Merge completion info
-		if newDelta.IsComplete || newDelta.StopReason != "" {
-			last.IsComplete = newDelta.IsComplete
-			if newDelta.StopReason != "" {
-				last.StopReason = newDelta.StopReason
-			}
-			if newDelta.Usage != (TokenUsage{}) {
-				last.Usage = newDelta.Usage
-			}
-			return
-		}
-
-		// Merge tool data
-		if newDelta.ToolData != "" && !last.IsComplete {
-			sameTool := (newDelta.ToolID == "" || newDelta.ToolID == last.ToolID) &&
-				(newDelta.ToolName == "" || newDelta.ToolName == last.ToolName)
-			if sameTool && !strings.HasSuffix(last.ToolData, newDelta.ToolData) {
-				last.ToolData += newDelta.ToolData
-				return
-			}
-		}
-
-		deltas = append(deltas, newDelta)
+		deltas = mergeTokenDelta(deltas, newDelta, cumulativeUsage)
 	}
 
 	// Helper to process candidates

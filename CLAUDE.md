@@ -42,7 +42,7 @@ linko/
 │   ├── dns/             # DNS server with geo-based splitting
 │   │   ├── splitter.go  # Domestic/foreign DNS routing
 │   │   ├── cache.go     # DNS caching
-│   │   └── dns.go       # DNS server implementation
+│   │   └── server.go    # DNS server implementation
 │   ├── ipdb/            # China IP detection using cidranger
 │   ├── mitm/            # HTTPS MITM proxy
 │   ├── proxy/           # Transparent proxy & firewall config
