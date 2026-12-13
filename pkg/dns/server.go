@@ -21,6 +21,7 @@ type DNSServer struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	statsCollector *DNSStatsCollector
+	clearOSCache   func()
 }
 
 // NewDNSServer creates a new DNS server
@@ -33,6 +34,7 @@ func NewDNSServer(addr string, splitter *DNSSplitter, cache *DNSCache) *DNSServe
 		ctx:            ctx,
 		cancel:         cancel,
 		statsCollector: NewDNSStatsCollector(),
+		clearOSCache:   clearDNSCache,
 	}
 }
 
@@ -59,7 +61,9 @@ func (s *DNSServer) Start() error {
 		}
 	})
 
-	clearDNSCache()
+	if s.clearOSCache != nil {
+		s.clearOSCache()
+	}
 	slog.Info("DNS server started", "address", s.addr, "mode", "UDP only (transparent proxy)")
 	return nil
 }

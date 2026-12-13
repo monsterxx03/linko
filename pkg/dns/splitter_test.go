@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -130,4 +131,98 @@ func TestDNSSplitter_UpstreamTCP_FallbackOnExchangeFailure(t *testing.T) {
 	if resp == nil || len(resp.Answer) != 1 {
 		t.Fatalf("expected 1 DNS answer, got %+v", resp)
 	}
+}
+
+func TestDNSSplitter_RoutingBehavior(t *testing.T) {
+	t.Run("domestic IP skips foreign DNS", func(t *testing.T) {
+		var foreignCalled atomic.Bool
+		domAddr, domStop := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			rr, _ := dns.NewRR(r.Question[0].Name + " 60 IN A 114.114.114.114")
+			resp.Answer = append(resp.Answer, rr)
+			_ = w.WriteMsg(resp)
+		})
+		defer domStop()
+
+		forAddr, forStop := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			foreignCalled.Store(true)
+			dns.HandleFailed(w, r)
+		})
+		defer forStop()
+
+		s := NewDNSSplitter([]string{domAddr}, []string{forAddr}, false, nil)
+		s.isChinaIP = func(ip string) bool { return ip == "114.114.114.114" }
+
+		q := new(dns.Msg)
+		q.SetQuestion("baidu.com.", dns.TypeA)
+		resp, err := s.SplitQuery(context.Background(), q)
+		if err != nil {
+			t.Fatalf("SplitQuery failed: %v", err)
+		}
+		if foreignCalled.Load() {
+			t.Fatal("foreign DNS should not be called when domestic DNS returned domestic IP")
+		}
+		if resp.Answer[0].(*dns.A).A.String() != "114.114.114.114" {
+			t.Fatalf("unexpected IP: %v", resp.Answer[0])
+		}
+	})
+
+	t.Run("foreign IP uses foreign DNS", func(t *testing.T) {
+		domAddr, domStop := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			rr, _ := dns.NewRR(r.Question[0].Name + " 60 IN A 1.2.3.4")
+			resp.Answer = append(resp.Answer, rr)
+			_ = w.WriteMsg(resp)
+		})
+		defer domStop()
+
+		forAddr, forStop := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			rr, _ := dns.NewRR(r.Question[0].Name + " 60 IN A 93.184.216.34")
+			resp.Answer = append(resp.Answer, rr)
+			_ = w.WriteMsg(resp)
+		})
+		defer forStop()
+
+		s := NewDNSSplitter([]string{domAddr}, []string{forAddr}, false, nil)
+		s.isChinaIP = func(string) bool { return false }
+
+		q := new(dns.Msg)
+		q.SetQuestion("example.com.", dns.TypeA)
+		resp, err := s.SplitQuery(context.Background(), q)
+		if err != nil {
+			t.Fatalf("SplitQuery failed: %v", err)
+		}
+		if resp.Answer[0].(*dns.A).A.String() != "93.184.216.34" {
+			t.Fatalf("expected foreign DNS answer 93.184.216.34, got %v", resp.Answer[0])
+		}
+	})
+
+	t.Run("foreign failure falls back to domestic result", func(t *testing.T) {
+		domAddr, domStop := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			rr, _ := dns.NewRR(r.Question[0].Name + " 60 IN A 1.2.3.4")
+			resp.Answer = append(resp.Answer, rr)
+			_ = w.WriteMsg(resp)
+		})
+		defer domStop()
+
+		// Closed port for foreign DNS -> connection error.
+		s := NewDNSSplitter([]string{domAddr}, []string{"127.0.0.1:1"}, true, nil)
+		s.isChinaIP = func(string) bool { return false }
+
+		q := new(dns.Msg)
+		q.SetQuestion("fallback.example.com.", dns.TypeA)
+		resp, err := s.SplitQuery(context.Background(), q)
+		if err != nil {
+			t.Fatalf("expected fallback to domestic result, got err: %v", err)
+		}
+		if resp.Answer[0].(*dns.A).A.String() != "1.2.3.4" {
+			t.Fatalf("expected fallback IP 1.2.3.4, got %v", resp.Answer[0])
+		}
+	})
 }

@@ -21,12 +21,33 @@ const pfTableName = "linko_reserved"
 const pfForceTableName = "linko_force"
 const pfConfPath = "/etc/pf.linko.conf"
 
+type darwinCmdRunner func(ctx context.Context, stdin string, name string, args ...string) (stdout string, stderr string, err error)
+
 type darwinFirewallManager struct {
-	fm *FirewallManager
+	fm            *FirewallManager
+	runCmd        darwinCmdRunner
+	readFile      func(string) ([]byte, error)
+	pfEnabledByUs bool
+}
+
+func defaultDarwinCmdRunner(ctx context.Context, stdin string, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
 }
 
 func newFirewallManagerImpl(fm *FirewallManager) FirewallManagerInterface {
-	return &darwinFirewallManager{fm: fm}
+	return &darwinFirewallManager{
+		fm:       fm,
+		runCmd:   defaultDarwinCmdRunner,
+		readFile: os.ReadFile,
+	}
 }
 
 func (d *darwinFirewallManager) SetupFirewallRules() error {
@@ -168,7 +189,7 @@ pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
 		RedirectDNS:    d.fm.redirectOpt.RedirectDNS,
 		RedirectPorts:  redirectPorts,
 		MITMGID:        d.fm.mitmGID,
-		ExtIf:          getDefaultInterface(),
+		ExtIf:          d.getDefaultInterface(),
 	}
 
 	var buf bytes.Buffer
@@ -187,16 +208,14 @@ pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
 // getDefaultInterface returns the network interface used for the default route.
 // This handles cases where a Mac has both Ethernet and WiFi connected —
 // "en0" is not always the active interface.
-func getDefaultInterface() string {
-	cmd := exec.Command("route", "-n", "get", "default")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+func (d *darwinFirewallManager) getDefaultInterface() string {
+	stdout, _, err := d.runCmd(context.Background(), "", "route", "-n", "get", "default")
+	if err != nil {
 		slog.Warn("failed to detect default interface, falling back to en0", "error", err)
 		return "en0"
 	}
 
-	for line := range strings.SplitSeq(stdout.String(), "\n") {
+	for line := range strings.SplitSeq(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if after, ok := strings.CutPrefix(line, "interface:"); ok {
 			iface := strings.TrimSpace(after)
@@ -217,13 +236,16 @@ func (d *darwinFirewallManager) CleanupFirewallRules() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "sudo", "pfctl", "-a", pfAnchorName, "-F", "all")
-	if err := cmd.Run(); err != nil {
+	if _, _, err := d.runCmd(ctx, "", "sudo", "pfctl", "-a", pfAnchorName, "-F", "all"); err != nil {
 		return fmt.Errorf("failed to flush linko anchor: %w", err)
 	}
 
-	if err := d.disablePf(ctx); err != nil {
-		slog.Warn("failed to disable pf", "error", err)
+	if d.pfEnabledByUs {
+		if err := d.disablePf(ctx); err != nil {
+			slog.Warn("failed to disable pf", "error", err)
+		} else {
+			d.pfEnabledByUs = false
+		}
 	}
 
 	if err := d.removeConfigFile(); err != nil {
@@ -238,24 +260,19 @@ func (d *darwinFirewallManager) CleanupFirewallRules() error {
 }
 
 func (d *darwinFirewallManager) disablePf(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "sudo", "pfctl", "-d")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pfctl -d failed: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(ctx, "", "sudo", "pfctl", "-d"); err != nil {
+		return fmt.Errorf("pfctl -d failed: %w\nstderr: %s", err, stderr)
 	}
 	return nil
 }
 
 func (d *darwinFirewallManager) isPfEnabled() bool {
-	cmd := exec.Command("sudo", "pfctl", "-s", "info")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	stdout, _, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-s", "info")
+	if err != nil {
 		slog.Warn("failed to check pf status", "error", err)
 		return false
 	}
-	return strings.Contains(stdout.String(), "Status: Enabled")
+	return strings.Contains(stdout, "Status: Enabled")
 }
 
 func (d *darwinFirewallManager) enablePf() error {
@@ -263,12 +280,10 @@ func (d *darwinFirewallManager) enablePf() error {
 		slog.Info("pf already enabled, skipping pfctl -e")
 		return nil
 	}
-	cmd := exec.Command("sudo", "pfctl", "-e")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pfctl -e failed: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-e"); err != nil {
+		return fmt.Errorf("pfctl -e failed: %w\nstderr: %s", err, stderr)
 	}
+	d.pfEnabledByUs = true
 	return nil
 }
 
@@ -283,19 +298,15 @@ func (d *darwinFirewallManager) enablePf() error {
 // flushing the entire state table, while achieving the same outcome:
 // all existing connections will be re-established and match our rdr rules.
 func (d *darwinFirewallManager) killPfStates() {
-	cmd := exec.Command("sudo", "pfctl", "-k", "0.0.0.0/0")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		slog.Warn("failed to kill pf states", "error", err, "stderr", stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-k", "0.0.0.0/0"); err != nil {
+		slog.Warn("failed to kill pf states", "error", err, "stderr", stderr)
 	} else {
 		slog.Info("killed all pf states, connections will re-establish through proxy")
 	}
 }
 
 func (d *darwinFirewallManager) removeConfigFile() error {
-	cmd := exec.Command("sudo", "rm", "-f", pfConfPath)
-	if err := cmd.Run(); err != nil {
+	if _, _, err := d.runCmd(context.Background(), "", "sudo", "rm", "-f", pfConfPath); err != nil {
 		return fmt.Errorf("failed to remove config file: %w", err)
 	}
 	return nil
@@ -304,7 +315,7 @@ func (d *darwinFirewallManager) removeConfigFile() error {
 func (d *darwinFirewallManager) removePfAnchorLine() error {
 	anchorLine := fmt.Sprintf(`load anchor "%s" from "%s"`, pfAnchorName, pfConfPath)
 
-	data, err := os.ReadFile("/etc/pf.conf")
+	data, err := d.readFile("/etc/pf.conf")
 	if err != nil {
 		return fmt.Errorf("failed to read /etc/pf.conf: %w", err)
 	}
@@ -320,34 +331,24 @@ func (d *darwinFirewallManager) removePfAnchorLine() error {
 			lines = append(lines, line)
 		}
 	}
-	newContent := strings.Join(lines, "\n")
+	newContent := strings.Join(lines, "\n") + "\n"
 
-	cmd := exec.Command("sudo", "sh", "-c", fmt.Sprintf("cat > /etc/pf.conf << 'EOF'\n%s\nEOF", newContent))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to write /etc/pf.conf: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), newContent, "sudo", "tee", "/etc/pf.conf"); err != nil {
+		return fmt.Errorf("failed to write /etc/pf.conf: %w\nstderr: %s", err, stderr)
 	}
 	return nil
 }
 
 func (d *darwinFirewallManager) writeMacOSRules(rules string) error {
-	cmd := exec.Command("sudo", "sh", "-c", fmt.Sprintf("cat > %s << 'EOF'\n%s\nEOF", pfConfPath, rules))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to write pf config: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), rules, "sudo", "tee", pfConfPath); err != nil {
+		return fmt.Errorf("failed to write pf config: %w\nstderr: %s", err, stderr)
 	}
 	return nil
 }
 
 func (d *darwinFirewallManager) loadMacOSAnchor() error {
-	cmd := exec.Command("sudo", "pfctl", "-f", "/etc/pf.conf")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to load pf config: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-f", "/etc/pf.conf"); err != nil {
+		return fmt.Errorf("failed to load pf config: %w\nstderr: %s", err, stderr)
 	}
 
 	return nil
@@ -356,7 +357,7 @@ func (d *darwinFirewallManager) loadMacOSAnchor() error {
 func (d *darwinFirewallManager) ensurePfAnchorLine() error {
 	anchorLine := fmt.Sprintf(`load anchor "%s" from "%s"`, pfAnchorName, pfConfPath)
 
-	data, err := os.ReadFile("/etc/pf.conf")
+	data, err := d.readFile("/etc/pf.conf")
 	if err != nil {
 		return fmt.Errorf("failed to read /etc/pf.conf: %w", err)
 	}
@@ -365,11 +366,8 @@ func (d *darwinFirewallManager) ensurePfAnchorLine() error {
 		return nil
 	}
 
-	cmd := exec.Command("sudo", "sh", "-c", fmt.Sprintf("echo '%s' >> /etc/pf.conf", anchorLine))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to append anchor line to /etc/pf.conf: %w\nstderr: %s", err, stderr.String())
+	if _, stderr, err := d.runCmd(context.Background(), anchorLine+"\n", "sudo", "tee", "-a", "/etc/pf.conf"); err != nil {
+		return fmt.Errorf("failed to append anchor line to /etc/pf.conf: %w\nstderr: %s", err, stderr)
 	}
 	return nil
 }
@@ -377,41 +375,31 @@ func (d *darwinFirewallManager) ensurePfAnchorLine() error {
 func (d *darwinFirewallManager) CheckFirewallStatus() (map[string]any, error) {
 	stats := make(map[string]any)
 
-	cmd := exec.Command("sudo", "pfctl", "-s", "info")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	stdout, _, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-s", "info")
+	if err != nil {
 		stats["enabled"] = false
 		stats["error"] = err.Error()
 	} else {
 		stats["enabled"] = true
-		stats["output"] = stdout.String()
+		stats["output"] = stdout
 	}
 
-	cmd = exec.Command("sudo", "pfctl", "-t", pfTableName, "-T", "show")
-	var tableBuf bytes.Buffer
-	cmd.Stdout = &tableBuf
-	cmd.Run()
-	stats["table"] = tableBuf.String()
+	tableOut, _, _ := d.runCmd(context.Background(), "", "sudo", "pfctl", "-t", pfTableName, "-T", "show")
+	stats["table"] = tableOut
 
-	cmd = exec.Command("sudo", "pfctl", "-a", pfAnchorName, "-s", "nat")
-	var anchorBuf bytes.Buffer
-	cmd.Stdout = &anchorBuf
-	cmd.Run()
-	stats["anchor_rules"] = anchorBuf.String()
+	anchorOut, _, _ := d.runCmd(context.Background(), "", "sudo", "pfctl", "-a", pfAnchorName, "-s", "nat")
+	stats["anchor_rules"] = anchorOut
 
 	return stats, nil
 }
 
 func (d *darwinFirewallManager) GetCurrentRules() ([]FirewallRule, error) {
-	cmd := exec.Command("sudo", "pfctl", "-a", pfAnchorName, "-s", "nat")
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	stdout, _, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-a", pfAnchorName, "-s", "nat")
+	if err != nil {
 		return nil, fmt.Errorf("failed to get MacOS rules: %w", err)
 	}
 
-	return d.parseMacOSRules(stdout.String()), nil
+	return d.parseMacOSRules(stdout), nil
 }
 
 func (d *darwinFirewallManager) parseMacOSRules(output string) []FirewallRule {

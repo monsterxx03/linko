@@ -20,6 +20,7 @@ type DNSSplitter struct {
 	useTCPForForeign bool
 	upstream         *proxy.UpstreamClient
 	client           *dns.Client
+	isChinaIP        func(string) bool
 }
 
 // NewDNSSplitter creates a new DNS splitter
@@ -30,6 +31,7 @@ func NewDNSSplitter(domesticDNS, foreignDNS []string, useTCPForForeign bool, ups
 		useTCPForForeign: useTCPForForeign,
 		upstream:         upstream,
 		client:           &dns.Client{Timeout: 5 * time.Second},
+		isChinaIP:        ipdb.IsChinaIP,
 	}
 }
 
@@ -149,11 +151,15 @@ func serverHostPort(server string) (string, int) {
 
 // areIPsDomestic checks if all IPs in the response are domestic
 func (s *DNSSplitter) areIPsDomestic(resp *dns.Msg) bool {
+	checkChina := s.isChinaIP
+	if checkChina == nil {
+		checkChina = ipdb.IsChinaIP
+	}
 	for _, answer := range resp.Answer {
 		switch a := answer.(type) {
 		case *dns.A:
 			ipStr := a.A.String()
-			if ipdb.IsChinaIP(ipStr) {
+			if checkChina(ipStr) {
 				return true
 			}
 		}

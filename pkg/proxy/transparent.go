@@ -24,15 +24,16 @@ type OriginalDst struct {
 
 // TransparentProxy represents a transparent proxy
 type TransparentProxy struct {
-	listenAddr  string
-	server      net.Listener
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	upstream    *UpstreamClient
-	mitmHandler *MITMHandler        // MITM handler for HTTPS traffic
-	mitmEnabled bool                // Whether MITM is enabled
-	onPanic     func(recovered any) // Callback when a goroutine panics
+	listenAddr    string
+	server        net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	upstream      *UpstreamClient
+	mitmHandler   *MITMHandler        // MITM handler for HTTPS traffic
+	mitmEnabled   bool                // Whether MITM is enabled
+	onPanic       func(recovered any) // Callback when a goroutine panics
+	originalDstFn func(net.Conn) (OriginalDst, error)
 }
 
 // NewTransparentProxy creates a new transparent proxy
@@ -116,7 +117,11 @@ func (p *TransparentProxy) handleConnection(clientConn net.Conn) {
 	}()
 
 	// Get original destination from connection
-	originalDst, err := p.getOriginalDestination(clientConn)
+	dstFn := p.originalDstFn
+	if dstFn == nil {
+		dstFn = p.getOriginalDestination
+	}
+	originalDst, err := dstFn(clientConn)
 	if err != nil {
 		slog.Error("Failed to get original destination", "error", err)
 		return
@@ -145,7 +150,7 @@ func (p *TransparentProxy) handleConnection(clientConn net.Conn) {
 	var targetConn net.Conn
 	targetHost := originalDst.IP.String()
 	targetPort := originalDst.Port
-	if p.upstream.IsEnabled() {
+	if p.upstream != nil && p.upstream.IsEnabled() {
 		targetConn, err = p.upstream.Connect(targetHost, targetPort)
 		if err != nil {
 			slog.Error("Failed to connect via upstream proxy", "target", originalDst, "error", err)

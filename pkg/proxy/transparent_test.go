@@ -1,10 +1,23 @@
 package proxy
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"log/slog"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/monsterxx03/linko/pkg/config"
+	"github.com/monsterxx03/linko/pkg/mitm"
 )
 
 // TestRelayBidirectionalTerminatesWhenPeerCloses verifies that when one peer
@@ -115,4 +128,146 @@ func TestRelayBidirectionalHalfClosePreservesInFlightData(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("relayBidirectional did not terminate after both sides closed")
 	}
+}
+
+func TestTransparentProxy_HandleConnection_DirectAndUpstream(t *testing.T) {
+	// Echo backend server.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	backendAddr := backendLn.Addr().(*net.TCPAddr)
+
+	go func() {
+		for {
+			srv, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(srv)
+		}
+	}()
+
+	p := NewTransparentProxy("127.0.0.1:0", NewUpstreamClient(config.UpstreamConfig{}))
+	p.originalDstFn = func(net.Conn) (OriginalDst, error) {
+		return OriginalDst{IP: backendAddr.IP, Port: backendAddr.Port}, nil
+	}
+
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer p.Stop()
+
+	conn, err := net.DialTimeout("tcp", p.server.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("ping-direct")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.(*net.TCPConn).CloseWrite()
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if string(got) != "ping-direct" {
+		t.Fatalf("got %q, want %q", string(got), "ping-direct")
+	}
+}
+
+func writeTestCAFiles(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "ca.crt")
+	keyPath = filepath.Join(dir, "ca.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func TestMITMHandler_WhitelistAndFallbackPreservesClientHello(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	certPath, keyPath := writeTestCAFiles(t)
+	mgr, err := mitm.NewManager(mitm.ManagerConfig{
+		CACertPath:   certPath,
+		CAKeyPath:    keyPath,
+		CertCacheDir: t.TempDir(),
+		Enabled:      true,
+	}, logger)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	p := NewTransparentProxy("127.0.0.1:0", NewUpstreamClient(config.UpstreamConfig{}))
+	mh := NewMITMHandler(p, mgr, []string{"allowed.example.com", "*.wildcard.test"}, logger)
+
+	if !mh.isInWhitelist("allowed.example.com") {
+		t.Error("expected exact domain match")
+	}
+	if !mh.isInWhitelist("sub.wildcard.test") {
+		t.Error("expected wildcard domain match")
+	}
+	if mh.isInWhitelist("bypass.example.com") {
+		t.Error("unexpected match for bypass domain")
+	}
+
+	clientConn, clientPeer := net.Pipe()
+	defer clientConn.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		tlsConn := tls.Client(clientPeer, &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         "bypass.example.com",
+		})
+		errCh <- tlsConn.Handshake()
+		_ = tlsConn.Close()
+	}()
+
+	wrapped, err := mh.HandleConnection(clientConn, OriginalDst{IP: net.IPv4(127, 0, 0, 1), Port: 443})
+	if err != nil {
+		t.Fatalf("HandleConnection failed: %v", err)
+	}
+	if wrapped == nil {
+		t.Fatal("expected non-nil wrapped BufferedConn when domain is not in whitelist")
+	}
+
+	// Reading from wrapped must replay the TLS ClientHello record intact.
+	var peek [5]byte
+	if _, err := io.ReadFull(wrapped, peek[:]); err != nil {
+		t.Fatalf("ReadFull from wrapped BufferedConn failed: %v", err)
+	}
+	if peek[0] != 0x16 {
+		t.Fatalf("first byte = 0x%x, want 0x16 (TLS Handshake)", peek[0])
+	}
+	_ = clientPeer.Close()
+	<-errCh
 }

@@ -1,7 +1,9 @@
 package dns
 
 import (
+	"cmp"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -150,23 +152,20 @@ func (c *DNSStatsCollector) GetTopDomains(limit int, sortBy string) []*DomainSta
 
 	switch sortBy {
 	case "queries":
-		for i := 0; i < len(domains)-1; i++ {
-			for j := i + 1; j < len(domains); j++ {
-				if atomic.LoadUint64(&domains[j].TotalQueries) > atomic.LoadUint64(&domains[i].TotalQueries) {
-					domains[i], domains[j] = domains[j], domains[i]
-				}
-			}
-		}
+		slices.SortFunc(domains, func(a, b *DomainStats) int {
+			return cmp.Compare(atomic.LoadUint64(&b.TotalQueries), atomic.LoadUint64(&a.TotalQueries))
+		})
 	case "response_time":
-		for i := 0; i < len(domains)-1; i++ {
-			for j := i + 1; j < len(domains); j++ {
-				avgI := float64(atomic.LoadUint64(&domains[i].TotalResponseNs)) / float64(atomic.LoadUint64(&domains[i].TotalQueries))
-				avgJ := float64(atomic.LoadUint64(&domains[j].TotalResponseNs)) / float64(atomic.LoadUint64(&domains[j].TotalQueries))
-				if avgJ > avgI {
-					domains[i], domains[j] = domains[j], domains[i]
-				}
+		avgNs := func(d *DomainStats) float64 {
+			q := atomic.LoadUint64(&d.TotalQueries)
+			if q == 0 {
+				return 0
 			}
+			return float64(atomic.LoadUint64(&d.TotalResponseNs)) / float64(q)
 		}
+		slices.SortFunc(domains, func(a, b *DomainStats) int {
+			return cmp.Compare(avgNs(b), avgNs(a))
+		})
 	}
 
 	if limit > 0 && limit < len(domains) {
@@ -211,6 +210,7 @@ func (c *DNSStatsCollector) GetStatsSummary() StatsSummary {
 }
 
 func (c *DNSStatsCollector) Shutdown() {
+	c.aggregationTicker.Stop()
 	close(c.done)
 	c.wg.Wait()
 }

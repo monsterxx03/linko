@@ -1,10 +1,20 @@
 package admin
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/monsterxx03/linko/pkg/dns"
 	"github.com/monsterxx03/linko/pkg/mitm"
 )
 
@@ -90,4 +100,215 @@ func TestSerializeLLMEvent(t *testing.T) {
 			t.Errorf("hostname = %q, want %q", decoded.Hostname, "api.example.com")
 		}
 	})
+}
+
+func TestAdminServer_HealthAndDNSEndpoints(t *testing.T) {
+	// 1. Health endpoint
+	srvNoDNS := NewAdminServer("127.0.0.1:0", "", false, nil, nil, nil)
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	srvNoDNS.handleHealth(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Fatalf("/health = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Nil DNS server returns 503 on all DNS endpoints
+	for _, tc := range []struct {
+		method  string
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{http.MethodGet, "/stats/dns", srvNoDNS.handleDNSStats},
+		{http.MethodPost, "/stats/dns/clear", srvNoDNS.handleDNSStatsClear},
+		{http.MethodPost, "/cache/dns/clear", srvNoDNS.handleDNSCacheClear},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		w := httptest.NewRecorder()
+		tc.handler(w, r)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s with nil dns = %d, want 503", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 3. Method not allowed checks
+	cache := dns.NewDNSCache(time.Minute, 10)
+	dnsSrv := dns.NewDNSServer("127.0.0.1:0", nil, cache)
+	t.Cleanup(func() { dnsSrv.Stop() })
+	srv := NewAdminServer("127.0.0.1:0", "", false, dnsSrv, nil, nil)
+
+	for _, tc := range []struct {
+		method  string
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{http.MethodPost, "/stats/dns", srv.handleDNSStats},
+		{http.MethodGet, "/stats/dns/clear", srv.handleDNSStatsClear},
+		{http.MethodGet, "/cache/dns/clear", srv.handleDNSCacheClear},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		w := httptest.NewRecorder()
+		tc.handler(w, r)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 4. Success responses with real DNSServer
+	for _, tc := range []struct {
+		method  string
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{http.MethodGet, "/stats/dns", srv.handleDNSStats},
+		{http.MethodPost, "/stats/dns/clear", srv.handleDNSStatsClear},
+		{http.MethodPost, "/cache/dns/clear", srv.handleDNSCacheClear},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		w := httptest.NewRecorder()
+		tc.handler(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s = %d %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+		var resp StatsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("invalid JSON from %s: %v", tc.path, err)
+		}
+		if resp.Code != 0 {
+			t.Errorf("%s response code = %d, want 0", tc.path, resp.Code)
+		}
+	}
+}
+
+func TestAdminServer_StaticAndEmbedUI(t *testing.T) {
+	// Static dir handler
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "hello.txt"), []byte("hi-ui"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	srvStatic := NewAdminServer("127.0.0.1:0", tmpDir, false, nil, nil, nil)
+	r := httptest.NewRequest(http.MethodGet, "/hello.txt", nil)
+	w := httptest.NewRecorder()
+	srvStatic.handleStatic().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Body.String() != "hi-ui" {
+		t.Fatalf("static handler = %d %q", w.Code, w.Body.String())
+	}
+
+	// Embedded FS handler
+	srvEmbed := NewAdminServer("127.0.0.1:0", "", true, nil, nil, nil)
+	wRoot := httptest.NewRecorder()
+	srvEmbed.handleEmbed().ServeHTTP(wRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wRoot.Code != http.StatusOK || !strings.Contains(wRoot.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("embed root = %d ct=%q", wRoot.Code, wRoot.Header().Get("Content-Type"))
+	}
+
+	wMiss := httptest.NewRecorder()
+	srvEmbed.handleEmbed().ServeHTTP(wMiss, httptest.NewRequest(http.MethodGet, "/does-not-exist.xyz", nil))
+	if wMiss.Code != http.StatusNotFound {
+		t.Fatalf("embed missing file = %d, want 404", wMiss.Code)
+	}
+}
+
+func TestAdminServer_SSEEndpoints(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	trafficBus := mitm.NewEventBus(logger, 10)
+	llmBus := mitm.NewEventBus(logger, 10)
+	srv := NewAdminServer("127.0.0.1:0", "", false, nil, trafficBus, llmBus)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("AdminServer.Start failed: %v", err)
+	}
+	t.Cleanup(func() { srv.Stop() })
+
+	addr := srv.listener.Addr().String()
+
+	checkSSE := func(path string, publish func()) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d", path, resp.StatusCode)
+		}
+
+		lines := make(chan string, 16)
+		go func() {
+			scanner := bufio.NewScanner(resp.Body)
+			for scanner.Scan() {
+				lines <- scanner.Text()
+			}
+			close(lines)
+		}()
+
+		// Wait for welcome event, then publish a live event.
+		var out strings.Builder
+		gotWelcome := false
+		for !gotWelcome {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("stream %s closed before welcome", path)
+				}
+				out.WriteString(line + "\n")
+				if strings.HasPrefix(line, "data:") {
+					gotWelcome = true
+				}
+			case <-ctx.Done():
+				t.Fatalf("timeout waiting for welcome on %s", path)
+			}
+		}
+
+		publish()
+
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("stream %s closed before live event", path)
+				}
+				out.WriteString(line + "\n")
+				if strings.HasPrefix(line, "data:") && !strings.Contains(line, "Connected") {
+					return out.String()
+				}
+			case <-ctx.Done():
+				t.Fatalf("timeout waiting for live event on %s, got:\n%s", path, out.String())
+			}
+		}
+	}
+
+	trafficOut := checkSSE("/api/mitm/traffic/sse", func() {
+		trafficBus.Publish(&mitm.TrafficEvent{Hostname: "api.test.local", Direction: "client->server"})
+	})
+	if !strings.Contains(trafficOut, "event: traffic") || !strings.Contains(trafficOut, "api.test.local") {
+		t.Fatalf("unexpected traffic SSE output:\n%s", trafficOut)
+	}
+
+	llmOut := checkSSE("/api/llm/conversation/sse", func() {
+		llmBus.Publish(&mitm.TrafficEvent{
+			Direction: "llm_token",
+			Extra:     map[string]any{"conversation_id": "c1", "delta": "hi"},
+		})
+	})
+	if !strings.Contains(llmOut, "event: llm_token") || !strings.Contains(llmOut, `"delta":"hi"`) {
+		t.Fatalf("unexpected LLM SSE output:\n%s", llmOut)
+	}
+
+	// Nil buses return 503
+	srvNil := NewAdminServer("127.0.0.1:0", "", false, nil, nil, nil)
+	for _, fn := range []func(http.ResponseWriter, *http.Request){
+		srvNil.handleMITMTrafficSSE,
+		srvNil.handleLLMConversationSSE,
+	} {
+		w := httptest.NewRecorder()
+		fn(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("nil bus SSE status = %d, want 503", w.Code)
+		}
+	}
 }
