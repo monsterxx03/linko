@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ type ConnectionHandler struct {
 	upstream        UpstreamClient
 	peekReader      *PeekReader // Optional pre-wrapped connection for whitelist check
 	inspector       *InspectorChain
+	serverRootCAs   *x509.CertPool // Optional custom root CAs for upstream TLS verification (nil uses system roots)
 }
 
 // UpstreamClient interface for connecting through upstream proxy
@@ -117,6 +119,7 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 	serverTLSConfig := &tls.Config{
 		ServerName: hostname,
 		NextProtos: []string{alpnHTTP11},
+		RootCAs:    h.serverRootCAs,
 	}
 
 	// Upgrade connection to TLS with client using the peek reader

@@ -129,6 +129,14 @@ func (s *AdminServer) Stop() {
 	s.wg.Wait()
 }
 
+// Addr returns the listener's bound address after Start has succeeded.
+func (s *AdminServer) Addr() string {
+	if s.listener == nil {
+		return ""
+	}
+	return s.listener.Addr().String()
+}
+
 // handleStatic serves static files from the UI directory
 func (s *AdminServer) handleStatic() http.Handler {
 	return http.FileServer(http.Dir(s.uiPath))

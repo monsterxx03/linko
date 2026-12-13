@@ -1,6 +1,8 @@
 package mitm
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -16,6 +18,7 @@ type Manager struct {
 	inspector       *InspectorChain
 	eventBus        *EventBus
 	llmEventBus     *EventBus
+	serverRootCAs   *x509.CertPool
 	mu              sync.RWMutex
 }
 
@@ -30,6 +33,7 @@ type ManagerConfig struct {
 	MaxBodySize         int64
 	EventHistorySize    int
 	LLMEventHistorySize int // Event history size for LLM inspector
+	ServerRootCAs       *x509.CertPool
 }
 
 // NewManager creates a new MITM manager
@@ -77,6 +81,7 @@ func NewManager(config ManagerConfig, logger *slog.Logger) (*Manager, error) {
 		inspector:       NewInspectorChain(),
 		eventBus:        NewEventBus(logger, config.EventHistorySize),
 		llmEventBus:     NewEventBus(logger, config.LLMEventHistorySize),
+		serverRootCAs:   config.ServerRootCAs,
 	}
 
 	// Share one HTTPProcessor across inspectors so each HTTP message is
@@ -103,9 +108,31 @@ func (m *Manager) GetCACertificatePath() string {
 	return m.certManager.GetCACertPath()
 }
 
+// GetCACertificate returns the loaded or generated CA certificate.
+func (m *Manager) GetCACertificate() *x509.Certificate {
+	return m.certManager.GetCACertificate()
+}
+
+// GetSiteCertificate returns a leaf certificate for hostname signed by this Manager's CA.
+func (m *Manager) GetSiteCertificate(hostname string) (*tls.Certificate, error) {
+	return m.siteCertManager.GetCertificate(hostname)
+}
+
+// SetServerRootCAs sets a custom root CA pool for upstream TLS verification.
+func (m *Manager) SetServerRootCAs(pool *x509.CertPool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.serverRootCAs = pool
+}
+
 // ConnectionHandlerWithPeekReader returns a connection handler that uses the provided PeekReader
 func (m *Manager) ConnectionHandlerWithPeekReader(upstream UpstreamClient, peekReader *PeekReader) *ConnectionHandler {
-	return NewConnectionHandler(m.siteCertManager, m.logger, upstream, m.inspector, peekReader)
+	m.mu.RLock()
+	rootCAs := m.serverRootCAs
+	m.mu.RUnlock()
+	h := NewConnectionHandler(m.siteCertManager, m.logger, upstream, m.inspector, peekReader)
+	h.serverRootCAs = rootCAs
+	return h
 }
 
 // GetEventBus returns the event bus for traffic events

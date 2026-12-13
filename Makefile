@@ -82,6 +82,11 @@ ui-build:
 	@echo "Building UI..."
 	cd $(UI_DIR) && $(BUN) run build
 
+# E2E tests (builds embedded UI, boots mock HTTPS/LLM origin + MITM + AdminServer, verifies in Chrome)
+e2e: ui-build
+	@echo "Running E2E tests..."
+	cd e2e && $(BUN)x playwright test
+
 # Help
 help:
 	@echo "Available targets:"
@@ -98,4 +103,5 @@ help:
 	@echo "  ui-deps      - Install UI dependencies"
 	@echo "  ui-dev       - Start UI dev server (http://localhost:5173)"
 	@echo "  ui-build     - Build UI to dist/admin"
+	@echo "  e2e          - Run browser E2E tests against real MITM & UI"
 	@echo "  help         - Show this help"
