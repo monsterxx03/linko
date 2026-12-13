@@ -1,13 +1,20 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 
 export interface CollapsibleSectionProps {
   title: string;
   defaultExpanded?: boolean;
+  syncVer?: number;
   children: React.ReactNode;
 }
 
-export function CollapsibleSection({ title, defaultExpanded = false, children }: CollapsibleSectionProps) {
+export function CollapsibleSection({ title, defaultExpanded = false, syncVer = 0, children }: CollapsibleSectionProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+
+  useEffect(() => {
+    if (syncVer > 0) {
+      setExpanded(defaultExpanded);
+    }
+  }, [syncVer, defaultExpanded]);
 
   const toggleExpanded = useCallback(() => {
     setExpanded(prev => !prev);

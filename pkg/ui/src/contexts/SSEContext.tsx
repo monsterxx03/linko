@@ -293,6 +293,7 @@ export interface Conversation {
   total_tokens: number;
   message_count?: number;
   started_at: number;
+  ended_at?: number;
   last_updated: number;
 }
 
@@ -508,11 +509,13 @@ class LLMConversationStore {
       msg.is_streaming = false;
       this.updateConversation(event.conversation_id, {
         status: "complete",
+        ended_at: conv.ended_at ?? Date.now(),
         messages: [...conv.messages],
       });
     } else {
       msg.is_streaming = true;
       this.updateConversation(event.conversation_id, {
+        ended_at: undefined,
         messages: [...conv.messages],
       });
     }
@@ -520,9 +523,15 @@ class LLMConversationStore {
 
   handleConversationUpdate(event: ConversationUpdateEvent): void {
     if (!event.conversation_id) return;
+    const conv = this.getOrCreate(event.conversation_id);
+    const endedAtUpdate =
+      event.status === "streaming"
+        ? { ended_at: undefined }
+        : { ended_at: conv.ended_at ?? Date.now() };
     this.updateConversation(event.conversation_id, {
       status: event.status,
       message_count: event.message_count,
+      ...endedAtUpdate,
       ...(event.total_tokens > 0 ? { total_tokens: event.total_tokens } : {}),
       ...(event.model ? { model: event.model } : {}),
     });

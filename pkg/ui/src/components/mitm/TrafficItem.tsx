@@ -91,9 +91,10 @@ function JsonBody({ body, contentType }: JsonBodyProps) {
 export interface TrafficItemProps {
   event: TrafficEvent;
   bodyExpanded: boolean;
+  bodyToggleVer: number;
 }
 
-export function TrafficItem({ event, bodyExpanded }: TrafficItemProps) {
+export function TrafficItem({ event, bodyExpanded, bodyToggleVer }: TrafficItemProps) {
   const [expanded, setExpanded] = useState(false);
   const { request, response } = event;
   const hasReq = request !== undefined;
@@ -186,7 +187,7 @@ export function TrafficItem({ event, bodyExpanded }: TrafficItemProps) {
                 <HeadersDisplay headers={request?.headers} />
               </CollapsibleSection>
               {request?.body && (
-                <CollapsibleSection title="Request Body" defaultExpanded={bodyExpanded}>
+                <CollapsibleSection title="Request Body" defaultExpanded={bodyExpanded} syncVer={bodyToggleVer}>
                   <JsonBody body={request.body} contentType={request.content_type} />
                 </CollapsibleSection>
               )}
@@ -199,7 +200,7 @@ export function TrafficItem({ event, bodyExpanded }: TrafficItemProps) {
                 <HeadersDisplay headers={response?.headers} />
               </CollapsibleSection>
               {response?.body && (
-                <CollapsibleSection title="Response Body" defaultExpanded={bodyExpanded}>
+                <CollapsibleSection title="Response Body" defaultExpanded={bodyExpanded} syncVer={bodyToggleVer}>
                   <JsonBody body={response.body} contentType={response.content_type} />
                 </CollapsibleSection>
               )}

@@ -20,11 +20,13 @@ type LLMInspector struct {
 	logger             *slog.Logger
 	eventBus           *EventBus
 	httpProc           HTTPProcessorInterface
-	requestPaths       sync.Map // requestID -> string (path)
-	conversationIDs    sync.Map // requestID -> string (conversationID)
-	processedBytes     sync.Map // requestID -> int (last processed byte position)
-	accumulatedContent sync.Map // requestID -> string (accumulated content for streaming)
-	toolCalls          sync.Map // requestID -> *streamToolCalls (accumulated tool calls)
+	requestPaths        sync.Map // requestID -> string (path)
+	conversationIDs     sync.Map // requestID -> string (conversationID)
+	processedBytes      sync.Map // requestID -> int (last processed byte position)
+	accumulatedContent  sync.Map // requestID -> string (accumulated content for streaming)
+	accumulatedThinking sync.Map // requestID -> string (accumulated thinking for streaming)
+	toolCalls           sync.Map // requestID -> *streamToolCalls (accumulated tool calls)
+	streamStates        sync.Map // requestID -> *llm.StreamState (per-stream parser state)
 }
 
 // streamToolCalls accumulates tool calls of one streaming response across
@@ -285,8 +287,13 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		return bodyBytes, false, nil
 	}
 
-	// Parse SSE stream tokens incrementally
-	deltas := provider.ParseSSEStreamFrom(bodyBytes[:endPos], startPos)
+	// Parse SSE stream tokens incrementally (preserving cross-chunk parser state when supported)
+	var deltas []llm.TokenDelta
+	if stateful, ok := provider.(llm.StatefulStreamProvider); ok {
+		deltas = stateful.ParseSSEStreamWithState(bodyBytes[:endPos], startPos, l.loadStreamState(requestID))
+	} else {
+		deltas = provider.ParseSSEStreamFrom(bodyBytes[:endPos], startPos)
+	}
 	l.processedBytes.Store(requestID, endPos)
 
 	// 从缓存中获取 conversationID（与请求时一致）
@@ -300,6 +307,10 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	if val, exists := l.accumulatedContent.Load(requestID); exists {
 		contentBuf.WriteString(val.(string))
 	}
+	var thinkingBuf strings.Builder
+	if val, exists := l.accumulatedThinking.Load(requestID); exists {
+		thinkingBuf.WriteString(val.(string))
+	}
 
 	// Accumulate tool calls for streaming completion. State lives in the
 	// inspector (not locally) because a tool call is usually announced in one
@@ -308,8 +319,9 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 
 	streamDone := false
 	for _, delta := range deltas {
-		// Accumulate content
+		// Accumulate content and thinking
 		contentBuf.WriteString(delta.Text)
+		thinkingBuf.WriteString(delta.Thinking)
 
 		// Accumulate tool calls across reads
 		toolID := toolState.record(delta)
@@ -324,7 +336,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 			ToolData:       delta.ToolData,
 			IsComplete:     delta.IsComplete,
 			StopReason:     delta.StopReason,
-			TokenCount:     delta.Usage.InputTokens,
+			TokenCount:     delta.Usage.OutputTokens,
 			TotalTokens:    delta.Usage.TotalTokens(),
 		}
 
@@ -342,6 +354,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 				Message: llm.LLMMessage{
 					Role:      "assistant",
 					Content:   []string{contentBuf.String()},
+					Thinking:  thinkingBuf.String(),
 					ToolCalls: toolCallsSlice,
 				},
 				TokenCount:  event.TokenCount,
@@ -361,6 +374,9 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		} else {
 			// 保存累积内容以便后续 chunk 使用
 			l.accumulatedContent.Store(requestID, contentBuf.String())
+			if thinkingBuf.Len() > 0 {
+				l.accumulatedThinking.Store(requestID, thinkingBuf.String())
+			}
 		}
 	}
 
@@ -369,10 +385,12 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 
 func (l *LLMInspector) clearRequestState(requestID string) {
 	l.accumulatedContent.Delete(requestID)
+	l.accumulatedThinking.Delete(requestID)
 	l.requestPaths.Delete(requestID)
 	l.conversationIDs.Delete(requestID)
 	l.processedBytes.Delete(requestID)
 	l.toolCalls.Delete(requestID)
+	l.streamStates.Delete(requestID)
 }
 
 // OnConnectionClosed purges all per-connection state when a connection
@@ -384,8 +402,19 @@ func (l *LLMInspector) OnConnectionClosed(connectionID string) {
 	deleteKeysByPrefix(&l.conversationIDs, prefix)
 	deleteKeysByPrefix(&l.processedBytes, prefix)
 	deleteKeysByPrefix(&l.accumulatedContent, prefix)
+	deleteKeysByPrefix(&l.accumulatedThinking, prefix)
 	deleteKeysByPrefix(&l.toolCalls, prefix)
+	deleteKeysByPrefix(&l.streamStates, prefix)
 	l.httpProc.ClearPendingByPrefix(prefix)
+}
+
+func (l *LLMInspector) loadStreamState(requestID string) *llm.StreamState {
+	if val, exists := l.streamStates.Load(requestID); exists {
+		return val.(*llm.StreamState)
+	}
+	state := &llm.StreamState{}
+	actual, _ := l.streamStates.LoadOrStore(requestID, state)
+	return actual.(*llm.StreamState)
 }
 
 // loadToolCalls returns the tool-call accumulator for requestID, creating it

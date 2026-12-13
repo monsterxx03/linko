@@ -258,29 +258,31 @@ func (a anthropicProvider) ParseFullRequest(hostname string, headers map[string]
 
 // ParseSSEStreamFrom parses SSE stream from a specific position for incremental processing
 func (a anthropicProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDelta {
+	return a.ParseSSEStreamWithState(body, startPos, nil)
+}
+
+// ParseSSEStreamWithState parses Anthropic SSE events incrementally while keeping
+// cumulative token usage and tool metadata across chunk boundaries in state.
+func (a anthropicProvider) ParseSSEStreamWithState(body []byte, startPos int, state *StreamState) []TokenDelta {
 	if startPos >= len(body) {
 		a.logger.Warn("sse startPos > len(body)", "startPos", startPos)
 		return nil
 	}
 
+	if state == nil {
+		state = &StreamState{}
+	}
+	toolInfoByIndex := state.ensureToolMap()
+
 	// Extract new lines from start position
 	remaining := string(body[startPos:])
 	lines := strings.Split(remaining, "\n")
-
-	// Track tool information by content block index
-	toolInfoByIndex := make(map[int]struct {
-		toolID   string
-		toolName string
-	})
-
-	// Track cumulative token usage
-	var cumulativeUsage TokenUsage
 
 	var deltas []TokenDelta
 
 	// Helper function to merge deltas of the same type
 	tryMergeDelta := func(newDelta TokenDelta) {
-		deltas = mergeTokenDelta(deltas, newDelta, cumulativeUsage)
+		deltas = mergeTokenDelta(deltas, newDelta, state.Usage)
 	}
 
 	for _, line := range lines {
@@ -328,8 +330,8 @@ func (a anthropicProvider) ParseSSEStreamFrom(body []byte, startPos int) []Token
 					ToolData: event.Delta.PartialJSON,
 				}
 				if toolInfo, exists := toolInfoByIndex[event.Index]; exists {
-					toolDelta.ToolID = toolInfo.toolID
-					toolDelta.ToolName = toolInfo.toolName
+					toolDelta.ToolID = toolInfo.ID
+					toolDelta.ToolName = toolInfo.Name
 				}
 				tryMergeDelta(toolDelta)
 			default:
@@ -340,12 +342,9 @@ func (a anthropicProvider) ParseSSEStreamFrom(body []byte, startPos int) []Token
 			case "thinking":
 				a.logger.Debug("thinking block started", "index", event.Index)
 			case "tool_use":
-				toolInfoByIndex[event.Index] = struct {
-					toolID   string
-					toolName string
-				}{
-					toolID:   event.ContentBlock.ID,
-					toolName: event.ContentBlock.Name,
+				toolInfoByIndex[event.Index] = StreamToolInfo{
+					ID:   event.ContentBlock.ID,
+					Name: event.ContentBlock.Name,
 				}
 				tryMergeDelta(TokenDelta{
 					ToolName: event.ContentBlock.Name,
@@ -361,10 +360,10 @@ func (a anthropicProvider) ParseSSEStreamFrom(body []byte, startPos int) []Token
 		case "message_delta":
 			// 使用根级别的 usage 字段（Anthropic API 在 message_delta 中返回的 usage 在根级别）
 			if event.Usage.OutputTokens > 0 {
-				cumulativeUsage.OutputTokens = event.Usage.OutputTokens
+				state.Usage.OutputTokens = event.Usage.OutputTokens
 			}
 			if event.Usage.InputTokens > 0 {
-				cumulativeUsage.InputTokens = event.Usage.InputTokens
+				state.Usage.InputTokens = event.Usage.InputTokens
 			}
 			tryMergeDelta(TokenDelta{
 				Text:       "",
@@ -373,9 +372,12 @@ func (a anthropicProvider) ParseSSEStreamFrom(body []byte, startPos int) []Token
 			})
 		case "message_start":
 			a.logger.Debug("message started", "role", event.Message.Role)
-			// Update cumulative input tokens
+			// Update cumulative input tokens (and output tokens if provided)
 			if event.Message.Usage.InputTokens > 0 {
-				cumulativeUsage.InputTokens = event.Message.Usage.InputTokens
+				state.Usage.InputTokens = event.Message.Usage.InputTokens
+			}
+			if event.Message.Usage.OutputTokens > 0 {
+				state.Usage.OutputTokens = event.Message.Usage.OutputTokens
 			}
 		case "message_stop":
 			a.logger.Debug("message stopped")

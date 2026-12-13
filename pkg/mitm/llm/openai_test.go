@@ -727,3 +727,28 @@ data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1677652288
 		provider.ParseSSEStreamFrom([]byte(body), 0)
 	}
 }
+
+func TestOpenAIParseSSEStreamWithState_ParallelToolsAcrossChunks(t *testing.T) {
+	provider := openaiProvider{logger: slog.Default()}
+	state := &StreamState{}
+
+	chunk1 := `data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"alpha","arguments":""}},{"index":1,"id":"call_1","type":"function","function":{"name":"beta","arguments":""}}]}}]}
+`
+	chunk2 := `data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"b\":2}"}}]}}]}
+data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}
+data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+`
+
+	body := []byte(chunk1 + chunk2)
+	_ = provider.ParseSSEStreamWithState([]byte(chunk1), 0, state)
+	d2 := provider.ParseSSEStreamWithState(body, len(chunk1), state)
+	if len(d2) != 2 {
+		t.Fatalf("chunk2 deltas = %d, want 2 (%+v)", len(d2), d2)
+	}
+	if d2[0].ToolID != "call_1" || d2[0].ToolData != `{"b":2}` {
+		t.Errorf("first delta = %+v, want call_1 arguments", d2[0])
+	}
+	if d2[1].ToolID != "call_0" || d2[1].ToolData != `{"a":1}` || !d2[1].IsComplete {
+		t.Errorf("second delta = %+v, want call_0 arguments + IsComplete", d2[1])
+	}
+}

@@ -189,25 +189,34 @@ func (g geminiProvider) extractToolsFromReq(req *GeminiRequest) []ToolDef {
 }
 
 func (g geminiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDelta {
+	return g.ParseSSEStreamWithState(body, startPos, nil)
+}
+
+// ParseSSEStreamWithState parses Gemini SSE events incrementally while keeping
+// cumulative token usage across chunk boundaries in state.
+func (g geminiProvider) ParseSSEStreamWithState(body []byte, startPos int, state *StreamState) []TokenDelta {
 	if startPos >= len(body) {
 		return nil
+	}
+
+	if state == nil {
+		state = &StreamState{}
 	}
 
 	remaining := string(body[startPos:])
 	lines := strings.Split(remaining, "\n")
 
 	var deltas []TokenDelta
-	var cumulativeUsage TokenUsage
 
 	tryMergeDelta := func(newDelta TokenDelta) {
-		deltas = mergeTokenDelta(deltas, newDelta, cumulativeUsage)
+		deltas = mergeTokenDelta(deltas, newDelta, state.Usage)
 	}
 
 	// Helper to process candidates
 	processCandidates := func(candidates []GeminiCandidate, usageMeta *GeminiUsageMetadata) {
 		if usageMeta != nil {
-			cumulativeUsage.InputTokens = usageMeta.PromptTokenCount
-			cumulativeUsage.OutputTokens = usageMeta.CandidatesTokenCount
+			state.Usage.InputTokens = usageMeta.PromptTokenCount
+			state.Usage.OutputTokens = usageMeta.CandidatesTokenCount
 		}
 
 		for _, candidate := range candidates {
@@ -255,7 +264,7 @@ func (g geminiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 					Text:       "",
 					IsComplete: true,
 					StopReason: stopReason,
-					Usage:      cumulativeUsage,
+					Usage:      state.Usage,
 				})
 			}
 		}

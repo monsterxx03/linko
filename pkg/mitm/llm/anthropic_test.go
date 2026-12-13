@@ -559,3 +559,40 @@ func TestAnthropicMessageContentTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestAnthropicParseSSEStreamWithState_AcrossChunks(t *testing.T) {
+	provider := anthropicProvider{logger: slog.Default()}
+	state := &StreamState{}
+
+	chunk1 := `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":120}}}
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_a","name":"search"}}
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_b","name":"fetch"}}
+`
+	chunk2 := `data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"u\":\"x\"}"}}
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"y\"}"}}
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}
+`
+
+	body := []byte(chunk1 + chunk2)
+	d1 := provider.ParseSSEStreamWithState([]byte(chunk1), 0, state)
+	if len(d1) != 2 {
+		t.Fatalf("chunk1 deltas = %d, want 2", len(d1))
+	}
+
+	d2 := provider.ParseSSEStreamWithState(body, len(chunk1), state)
+	if len(d2) != 2 {
+		t.Fatalf("chunk2 deltas = %d, want 2 (%+v)", len(d2), d2)
+	}
+	if d2[0].ToolID != "call_b" || d2[0].ToolName != "fetch" {
+		t.Errorf("first chunk2 delta tool = (%q, %q), want (call_b, fetch)", d2[0].ToolID, d2[0].ToolName)
+	}
+	if d2[1].ToolID != "call_a" || d2[1].ToolName != "search" {
+		t.Errorf("second chunk2 delta tool = (%q, %q), want (call_a, search)", d2[1].ToolID, d2[1].ToolName)
+	}
+	if !d2[1].IsComplete {
+		t.Error("expected final delta IsComplete=true")
+	}
+	if d2[1].Usage.InputTokens != 120 || d2[1].Usage.OutputTokens != 35 {
+		t.Errorf("final usage = %+v, want {InputTokens:120 OutputTokens:35}", d2[1].Usage)
+	}
+}

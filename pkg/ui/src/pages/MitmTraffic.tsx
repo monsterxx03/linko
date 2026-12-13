@@ -5,7 +5,7 @@ import { TrafficHeader, TrafficControls, TrafficItem } from '../components/mitm'
 
 function MitmTraffic() {
   const { events, isConnected, error, search, setSearch, clear, reconnect } = useTraffic();
-  const [collapseVer, setCollapseVer] = useState(0);
+  const [bodyToggleVer, setBodyToggleVer] = useState(0);
   const [bodyExpanded, setBodyExpanded] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -13,9 +13,9 @@ function MitmTraffic() {
     setSearch(value);
   }, [setSearch]);
 
-  const handleCollapseBodies = useCallback(() => {
-    setBodyExpanded(false);
-    setCollapseVer(v => v + 1);
+  const handleToggleBodies = useCallback(() => {
+    setBodyExpanded(prev => !prev);
+    setBodyToggleVer(v => v + 1);
   }, []);
 
   return (
@@ -24,7 +24,8 @@ function MitmTraffic() {
         isConnected={isConnected}
         error={error}
         eventCount={events.length}
-        onCollapseBodies={handleCollapseBodies}
+        bodyExpanded={bodyExpanded}
+        onToggleBodies={handleToggleBodies}
         onClear={clear}
         onReconnect={reconnect}
       />
@@ -77,7 +78,7 @@ function MitmTraffic() {
               </div>
             )}
             {events.map((e: TrafficEvent) => (
-              <TrafficItem key={`${e.id}-${collapseVer}`} event={e} bodyExpanded={bodyExpanded} />
+              <TrafficItem key={e.id} event={e} bodyExpanded={bodyExpanded} bodyToggleVer={bodyToggleVer} />
             ))}
           </div>
         </div>

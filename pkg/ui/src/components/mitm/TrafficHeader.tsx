@@ -4,7 +4,8 @@ export interface TrafficHeaderProps {
   isConnected: boolean;
   error: string | null;
   eventCount: number;
-  onCollapseBodies: () => void;
+  bodyExpanded: boolean;
+  onToggleBodies: () => void;
   onClear: () => void;
   onReconnect: () => void;
 }
@@ -13,7 +14,8 @@ export function TrafficHeader({
   isConnected,
   error,
   eventCount,
-  onCollapseBodies,
+  bodyExpanded,
+  onToggleBodies,
   onClear,
   onReconnect,
 }: TrafficHeaderProps) {
@@ -42,10 +44,10 @@ export function TrafficHeader({
         </div>
         <div className="flex gap-2.5">
           <button
-            onClick={onCollapseBodies}
+            onClick={onToggleBodies}
             className="px-4 py-2 text-sm font-medium text-bg-700 bg-bg-100 rounded-lg hover:bg-bg-200 active:bg-bg-300 transition-colors duration-150"
           >
-            Collapse Bodies
+            {bodyExpanded ? 'Collapse Bodies' : 'Expand Bodies'}
           </button>
           <button
             onClick={onClear}

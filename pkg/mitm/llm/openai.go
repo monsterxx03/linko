@@ -132,11 +132,19 @@ type OpenAIChunkChoice struct {
 	Usage            OpenAIUsage `json:"usage"`                       // for streaming final usage
 }
 
+// OpenAIStreamToolCall represents a streamed tool-call delta with its optional index.
+type OpenAIStreamToolCall struct {
+	Index    *int         `json:"index,omitempty"`
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
 type OpenAIDelta struct {
-	Role             string     `json:"role,omitempty"`
-	Content          string     `json:"content,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"` // o1 model's reasoning delta
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	Role             string                 `json:"role,omitempty"`
+	Content          string                 `json:"content,omitempty"`
+	ReasoningContent string                 `json:"reasoning_content,omitempty"` // o1 model's reasoning delta
+	ToolCalls        []OpenAIStreamToolCall `json:"tool_calls,omitempty"`
 }
 
 // openaiProvider implements Provider for OpenAI Chat API
@@ -295,27 +303,29 @@ func (o openaiProvider) extractToolsFromReq(req *OpenAIRequest) []ToolDef {
 
 // ParseSSEStreamFrom parses SSE stream from a specific position for incremental processing
 func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDelta {
+	return o.ParseSSEStreamWithState(body, startPos, nil)
+}
+
+// ParseSSEStreamWithState parses OpenAI SSE events incrementally while keeping
+// cumulative token usage and tool metadata across chunk boundaries in state.
+func (o openaiProvider) ParseSSEStreamWithState(body []byte, startPos int, state *StreamState) []TokenDelta {
 	if startPos >= len(body) {
 		return nil
 	}
 
+	if state == nil {
+		state = &StreamState{}
+	}
+	toolInfoByIndex := state.ensureToolMap()
+
 	remaining := string(body[startPos:])
 	lines := strings.Split(remaining, "\n")
-
-	// Track cumulative token usage
-	var cumulativeUsage TokenUsage
-
-	// Track tool call info by index
-	toolInfoByIndex := make(map[int]struct {
-		toolID   string
-		toolName string
-	})
 
 	var deltas []TokenDelta
 
 	// Helper function to merge deltas of the same type
 	tryMergeDelta := func(newDelta TokenDelta) {
-		deltas = mergeTokenDelta(deltas, newDelta, cumulativeUsage)
+		deltas = mergeTokenDelta(deltas, newDelta, state.Usage)
 	}
 
 	for _, line := range lines {
@@ -344,15 +354,15 @@ func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 
 		// Update cumulative usage if present
 		if chunk.Usage.CompletionTokens > 0 || chunk.Usage.PromptTokens > 0 {
-			cumulativeUsage.InputTokens = chunk.Usage.PromptTokens
-			cumulativeUsage.OutputTokens = chunk.Usage.CompletionTokens
+			state.Usage.InputTokens = chunk.Usage.PromptTokens
+			state.Usage.OutputTokens = chunk.Usage.CompletionTokens
 		}
 
 		for _, choice := range chunk.Choices {
 			// Check for usage in choice (some API versions include it here)
 			if choice.Usage.CompletionTokens > 0 || choice.Usage.PromptTokens > 0 {
-				cumulativeUsage.InputTokens = choice.Usage.PromptTokens
-				cumulativeUsage.OutputTokens = choice.Usage.CompletionTokens
+				state.Usage.InputTokens = choice.Usage.PromptTokens
+				state.Usage.OutputTokens = choice.Usage.CompletionTokens
 			}
 
 			// Handle reasoning_content (for o1 model streaming)
@@ -372,14 +382,15 @@ func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 			// Handle tool calls
 			if len(choice.Delta.ToolCalls) > 0 {
 				for i, toolCall := range choice.Delta.ToolCalls {
+					idx := i
+					if toolCall.Index != nil {
+						idx = *toolCall.Index
+					}
 					if toolCall.ID != "" && toolCall.Function.Name != "" {
 						// Store tool info for later use
-						toolInfoByIndex[i] = struct {
-							toolID   string
-							toolName string
-						}{
-							toolID:   toolCall.ID,
-							toolName: toolCall.Function.Name,
+						toolInfoByIndex[idx] = StreamToolInfo{
+							ID:   toolCall.ID,
+							Name: toolCall.Function.Name,
 						}
 						tryMergeDelta(TokenDelta{
 							ToolName: toolCall.Function.Name,
@@ -387,9 +398,11 @@ func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 						})
 					}
 					if toolCall.Function.Arguments != "" {
-						var toolID string
-						if info, exists := toolInfoByIndex[i]; exists {
-							toolID = info.toolID
+						toolID := toolCall.ID
+						if toolID == "" {
+							if info, exists := toolInfoByIndex[idx]; exists {
+								toolID = info.ID
+							}
 						}
 						tryMergeDelta(TokenDelta{
 							ToolData: toolCall.Function.Arguments,
@@ -405,7 +418,7 @@ func (o openaiProvider) ParseSSEStreamFrom(body []byte, startPos int) []TokenDel
 					Text:       "",
 					IsComplete: true,
 					StopReason: choice.FinishReason,
-					Usage:      cumulativeUsage,
+					Usage:      state.Usage,
 				})
 			}
 		}

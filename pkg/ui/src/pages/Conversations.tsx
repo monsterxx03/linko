@@ -38,12 +38,14 @@ const ConversationList = memo(function ConversationList({
   conversations,
   currentId,
   onSelect,
+  onClear,
   isCollapsed,
   onCollapse
 }: {
   conversations: Conversation[];
   currentId: string | null;
   onSelect: (id: string) => void;
+  onClear: () => void;
   isCollapsed?: boolean;
   onCollapse?: () => void;
 }) {
@@ -97,16 +99,28 @@ const ConversationList = memo(function ConversationList({
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-bg-200">
         <span className="text-xs font-medium text-bg-500 uppercase tracking-wide">Conversations</span>
-        <button
-          type="button"
-          onClick={onCollapse}
-          className="p-1 hover:bg-bg-100 rounded transition-colors"
-          title="Collapse sidebar"
-        >
-          <svg className="w-4 h-4 text-bg-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 19l-7-7 7-7m8 14l-7-7 7-7" />
-          </svg>
-        </button>
+        <div className="flex items-center gap-1">
+          {conversations.length > 0 && (
+            <button
+              type="button"
+              onClick={onClear}
+              className="px-2 py-0.5 text-xs text-bg-500 hover:text-bg-700 hover:bg-bg-100 rounded transition-colors"
+              title="Clear conversations"
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCollapse}
+            className="p-1 hover:bg-bg-100 rounded transition-colors"
+            title="Collapse sidebar"
+          >
+            <svg className="w-4 h-4 text-bg-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 19l-7-7 7-7m8 14l-7-7 7-7" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* List */}
@@ -124,7 +138,8 @@ const ConversationList = memo(function ConversationList({
       {conversations.map((conv) => {
         const isSelected = conv.id === currentId;
         const lastMessage = conv.messages[conv.messages.length - 1];
-        const duration = Date.now() - conv.started_at;
+        const endTime = conv.status === 'streaming' ? Date.now() : (conv.ended_at ?? conv.last_updated);
+        const duration = Math.max(0, endTime - conv.started_at);
 
         return (
           <li key={conv.id}>
@@ -316,6 +331,10 @@ export default function Conversations() {
     conversations,
     currentConversationId,
     setCurrentConversationId,
+    isConnected,
+    error,
+    clear,
+    reconnect,
   } = useLLMConversation();
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -326,6 +345,33 @@ export default function Conversations() {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
+      {(error || !isConnected) && (
+        <div
+          className={`mb-3 px-4 py-2.5 rounded-xl border flex items-center justify-between text-sm ${
+            error
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-amber-50 border-amber-200 text-amber-700'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                error ? 'bg-red-500' : 'bg-amber-500 animate-pulse'
+              }`}
+            />
+            <span>{error ? `Connection error: ${error}` : 'Connecting to LLM SSE endpoint...'}</span>
+          </div>
+          {error && (
+            <button
+              type="button"
+              onClick={reconnect}
+              className="px-3 py-1 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-100 transition-colors"
+            >
+              Reconnect
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Main content */}
       <div className="flex-1 min-h-0 flex border border-bg-200 rounded-xl bg-white">
@@ -339,6 +385,7 @@ export default function Conversations() {
             conversations={conversations}
             currentId={currentConversationId}
             onSelect={handleSelect}
+            onClear={clear}
             isCollapsed={sidebarCollapsed}
             onCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
           />

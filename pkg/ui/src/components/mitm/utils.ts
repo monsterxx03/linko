@@ -46,6 +46,10 @@ export function formatTimestamp(ts: number): string {
   return new Date(ts).toLocaleString();
 }
 
+function escapeSingleQuoted(value: string): string {
+  return value.replace(/'/g, "'\\''");
+}
+
 export function toCurl(event: TrafficEvent): string {
   const { request, hostname } = event;
   if (!request) return '';
@@ -55,13 +59,13 @@ export function toCurl(event: TrafficEvent): string {
   // Headers
   if (request.headers) {
     for (const [k, v] of Object.entries(request.headers)) {
-      curl += ` \\\n  -H '${k}: ${v}'`;
+      curl += ` \\\n  -H '${escapeSingleQuoted(`${k}: ${v}`)}'`;
     }
   }
 
   // Body
   if (request.body) {
-    curl += ` \\\n  -d '${request.body.replace(/'/g, "'\\''")}'`;
+    curl += ` \\\n  -d '${escapeSingleQuoted(request.body)}'`;
   }
 
   // Build full URL with hostname
@@ -71,7 +75,7 @@ export function toCurl(event: TrafficEvent): string {
   const scheme = isLocalhost || isIP ? 'http' : 'https';
   const fullUrl = hostname && request.url ? `${scheme}://${hostname}${request.url}` : (request.url || '');
 
-  curl += ` \\\n  '${fullUrl}'`;
+  curl += ` \\\n  '${escapeSingleQuoted(fullUrl)}'`;
 
   return curl;
 }

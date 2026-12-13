@@ -410,8 +410,14 @@ func assertLLMStateCleared(t *testing.T, inspector *LLMInspector, requestID stri
 	if _, ok := inspector.accumulatedContent.Load(requestID); ok {
 		t.Error("accumulatedContent entry not cleared")
 	}
+	if _, ok := inspector.accumulatedThinking.Load(requestID); ok {
+		t.Error("accumulatedThinking entry not cleared")
+	}
 	if _, ok := inspector.toolCalls.Load(requestID); ok {
 		t.Error("toolCalls entry not cleared")
+	}
+	if _, ok := inspector.streamStates.Load(requestID); ok {
+		t.Error("streamStates entry not cleared")
 	}
 	if _, ok := inspector.httpProc.GetPendingMessage(requestID); ok {
 		t.Error("httpProc pending entry not cleared")
@@ -881,4 +887,45 @@ func TestInspectorChain_SharedHTTPProcessorParsesOnce(t *testing.T) {
 		t.Error("sharedProc pending entry was not cleared on stream completion")
 	}
 	assertLLMStateCleared(t, llmInsp, requestID)
+}
+
+func TestLLMInspector_StreamingPreservesInputTokensAndThinking(t *testing.T) {
+	logger := slog.Default()
+	bus := NewEventBus(logger, 100)
+	insp := NewLLMInspector(logger, bus, "")
+	sub := bus.SubscribeWithName("test-usage")
+	defer bus.Unsubscribe(sub)
+
+	const connID = "conn-usage"
+	const requestID = connID + "-1"
+
+	if _, err := insp.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect request failed: %v", err)
+	}
+
+	chunk1 := sseResponseHeaders +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":80}}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 1\"}}\n\n"
+	chunk2 := "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n"
+
+	if _, err := insp.Inspect(DirectionServerToClient, []byte(chunk1), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect chunk1 failed: %v", err)
+	}
+	if _, err := insp.Inspect(DirectionServerToClient, []byte(chunk2), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("Inspect chunk2 failed: %v", err)
+	}
+
+	_, msgs := decodeLLMEvents(t, sub)
+	if len(msgs) != 1 {
+		t.Fatalf("got %d assistant llm_message events, want 1", len(msgs))
+	}
+	finalMsg := msgs[0]
+	if finalMsg.TotalTokens != 100 || finalMsg.TokenCount != 20 {
+		t.Errorf("finalMsg tokens = (TokenCount=%d, TotalTokens=%d), want (20, 100)", finalMsg.TokenCount, finalMsg.TotalTokens)
+	}
+	if finalMsg.Message.Thinking != "step 1" {
+		t.Errorf("finalMsg.Message.Thinking = %q, want %q", finalMsg.Message.Thinking, "step 1")
+	}
+	assertLLMStateCleared(t, insp, requestID)
 }
