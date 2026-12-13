@@ -13,7 +13,7 @@ func TestDarwinFirewallManager_RenderAndParse(t *testing.T) {
 		"9890",
 		"6363",
 		[]string{"223.5.5.5", "114.114.114.114"},
-		RedirectOption{RedirectDNS: true, RedirectHTTP: true, RedirectHTTPS: true, RedirectSSH: true},
+		RedirectOption{RedirectDNS: true, RedirectHTTP: true, RedirectHTTPS: true, RedirectSSH: true, ForceIPv4: true},
 		[]string{"10.20.0.0/16"},
 		nil,
 		8001,
@@ -38,6 +38,9 @@ func TestDarwinFirewallManager_RenderAndParse(t *testing.T) {
 		`{ 80, 443, 22 }`,
 		`10.20.0.0/16`,
 		`group != 8001`,
+		`block return-rst out quick on $ext_if inet6 proto tcp from any to any port { 80, 443, 22 } group != 8001`,
+		`block return out quick on $ext_if inet6 proto { udp, tcp } from any to any port 53 group != 8001`,
+		`group = 8001`,
 	} {
 		if !strings.Contains(rules, want) {
 			t.Errorf("rendered rules missing %q:\n%s", want, rules)

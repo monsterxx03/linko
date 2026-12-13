@@ -16,6 +16,7 @@ import (
 
 	"github.com/monsterxx03/linko/pkg/dns"
 	"github.com/monsterxx03/linko/pkg/mitm"
+	"github.com/monsterxx03/linko/pkg/record"
 )
 
 func TestSerializeTrafficEvent(t *testing.T) {
@@ -310,5 +311,82 @@ func TestAdminServer_SSEEndpoints(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable {
 			t.Errorf("nil bus SSE status = %d, want 503", w.Code)
 		}
+	}
+}
+
+func TestAdminServer_RecordLifecycle(t *testing.T) {
+	logger := slog.Default()
+	trafficBus := mitm.NewEventBus(logger, 20)
+	llmBus := mitm.NewEventBus(logger, 20)
+
+	srv := NewAdminServer("127.0.0.1:0", "", false, nil, trafficBus, llmBus)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Stop()
+
+	baseURL := "http://" + srv.Addr()
+
+	// Start recording
+	resp, err := http.Post(baseURL+"/api/record/start", "application/json", strings.NewReader(`{"masked":true}`))
+	if err != nil {
+		t.Fatalf("POST /api/record/start failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("start status = %d, want 200", resp.StatusCode)
+	}
+
+	trafficBus.Publish(&mitm.TrafficEvent{
+		ID:       "rec-t1",
+		Hostname: "api.anthropic.com",
+		Request: &mitm.HTTPRequest{
+			Method:  "POST",
+			URL:     "/v1/messages",
+			Headers: map[string]string{"x-api-key": "top-secret"},
+		},
+	})
+	llmBus.Publish(&mitm.TrafficEvent{
+		Direction: "llm_token",
+		Extra:     map[string]any{"id": "m1", "conversation_id": "c1", "delta": "hi"},
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stResp, err := http.Get(baseURL + "/api/record/status")
+		if err == nil {
+			var st record.Status
+			_ = json.NewDecoder(stResp.Body).Decode(&st)
+			stResp.Body.Close()
+			if st.EventCount >= 2 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	stopResp, err := http.Post(baseURL+"/api/record/stop", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/record/stop failed: %v", err)
+	}
+	var stopped record.Status
+	_ = json.NewDecoder(stopResp.Body).Decode(&stopped)
+	stopResp.Body.Close()
+	if stopResp.StatusCode != http.StatusOK || stopped.Recording || !stopped.HasFile || stopped.EventCount != 2 {
+		t.Fatalf("unexpected stop result (HTTP %d): %+v", stopResp.StatusCode, stopped)
+	}
+
+	dlResp, err := http.Get(baseURL + "/api/record/download")
+	if err != nil {
+		t.Fatalf("GET /api/record/download failed: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("download status = %d, want 200", dlResp.StatusCode)
+	}
+	body := string(bodyBytes)
+	if !strings.Contains(body, "api.anthropic.com") || strings.Contains(body, "top-secret") {
+		t.Fatalf("unexpected downloaded recording:\n%s", body)
 	}
 }

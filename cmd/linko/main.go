@@ -25,6 +25,7 @@ func main() {
 	rootCmd.AddCommand(isCnIPCmd)
 	rootCmd.AddCommand(genCaCmd)
 	rootCmd.AddCommand(cleanupCmd)
+	rootCmd.AddCommand(recordCmd)
 	rootCmd.AddCommand(versionCmd)
 
 	if err := rootCmd.Execute(); err != nil {

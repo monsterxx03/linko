@@ -6,6 +6,7 @@ export interface UseLLMConversationReturn {
   currentConversationId: string | null;
   setCurrentConversationId: (id: string | null) => void;
   isConnected: boolean;
+  isPlayback: boolean;
   error: string | null;
   clear: () => void;
   reconnect: () => void;
@@ -16,6 +17,7 @@ export function useLLMConversation(): UseLLMConversationReturn {
     llmConversations$,
     isLLMConnected,
     llmError,
+    playback,
     clearLLM,
     reconnectLLM,
   } = useSSEContext();
@@ -39,6 +41,7 @@ export function useLLMConversation(): UseLLMConversationReturn {
     currentConversationId,
     setCurrentConversationId,
     isConnected: isLLMConnected,
+    isPlayback: playback.active,
     error: llmError,
     clear,
     reconnect: reconnectLLM,

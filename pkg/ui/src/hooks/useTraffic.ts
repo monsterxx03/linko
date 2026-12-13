@@ -4,6 +4,7 @@ import { useSSEContext, TrafficEvent } from '../contexts/SSEContext';
 export interface UseTrafficReturn {
   events: TrafficEvent[];
   isConnected: boolean;
+  isPlayback: boolean;
   error: string | null;
   search: string;
   setSearch: (search: string) => void;
@@ -16,6 +17,7 @@ export function useTraffic(): UseTrafficReturn {
     trafficAllEvents$,
     isTrafficConnected,
     trafficError,
+    playback,
     clearTraffic,
     reconnectTraffic,
   } = useSSEContext();
@@ -54,6 +56,7 @@ export function useTraffic(): UseTrafficReturn {
   return {
     events,
     isConnected: isTrafficConnected,
+    isPlayback: playback.active,
     error: trafficError,
     search,
     setSearch,

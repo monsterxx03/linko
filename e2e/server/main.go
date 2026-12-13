@@ -266,6 +266,7 @@ func main() {
 			map[string]string{
 				"X-Tachi-Session-Id": "e2e-conv-1",
 				"X-Custom-Quote":     "user's-check",
+				"X-Api-Key":          "e2e-secret-key",
 			},
 			`{"model":"claude-3-5-sonnet-20241022","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"帮我查下天气"}]}`,
 		)

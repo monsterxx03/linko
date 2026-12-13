@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -214,6 +216,62 @@ test.describe('Linko E2E', () => {
     await page.getByRole('button', { name: 'LLM' }).click();
     await page.getByTitle('Clear conversations').click();
     await expect(page.getByText('No conversations yet')).toBeVisible();
+
+    // 6. Record a live session in Web UI, download it, clear UI, and replay via timeline
+    await page.getByRole('button', { name: 'Record', exact: true }).click();
+    const stopBtn = page.getByRole('button', { name: /^Stop \(/ });
+    await expect(stopBtn).toBeVisible();
+
+    const recResp = await page.request.post(`${endpoints.controlUrl}/trigger/anthropic-stream`);
+    expect(recResp.ok()).toBe(true);
+    await expect(page.locator('button', { hasText: 'tachi-e2e-conv-1' })).toContainText('Done');
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      stopBtn.click(),
+    ]);
+    const savedRecPath = path.join(os.tmpdir(), `linko-e2e-${Date.now()}.linko.jsonl`);
+    await download.saveAs(savedRecPath);
+
+    const recContent = await fs.readFile(savedRecPath, 'utf8');
+    expect(recContent).toContain('"type":"meta"');
+    expect(recContent).toContain('"masked":true');
+    expect(recContent).toContain('api.anthropic.com');
+    expect(recContent).not.toContain('e2e-secret-key');
+
+    // Clear both views before loading the recording file
+    await page.getByTitle('Clear conversations').click();
+    await expect(page.getByText('No conversations yet')).toBeVisible();
+    await page.getByRole('button', { name: 'MITM' }).click();
+    await page.getByRole('button', { name: 'Clear Traffic' }).click();
+    await expect(page.getByText('Captured: 0')).toBeVisible();
+
+    // Load the downloaded .linko.jsonl file into timeline playback
+    await page.locator('input[type="file"]').setInputFiles(savedRecPath);
+    await fs.rm(savedRecPath, { force: true });
+
+    await expect(page.getByText('Playback', { exact: true }).first()).toBeVisible();
+    await expect(page.getByLabel('Playback timeline')).toBeVisible();
+
+    // Wait for timed playback to complete (or fast-forward) and verify traffic + LLM views
+    await expect(page.getByText('Captured: 1')).toBeVisible();
+    await page.getByRole('button', { name: 'LLM' }).click();
+    await expect(page.locator('button', { hasText: 'tachi-e2e-conv-1' })).toContainText('Done');
+
+    // Scrub timeline back to 0ms, verify cleared/beginning, then Instant replay to end
+    const slider = page.getByLabel('Playback timeline');
+    await slider.fill('0');
+    await slider.dispatchEvent('change');
+    await page.getByRole('button', { name: 'Instant' }).click();
+    const replayedConv = page.locator('button', { hasText: 'tachi-e2e-conv-1' });
+    await expect(replayedConv).toContainText('60 tokens');
+    await replayedConv.click();
+    await expect(page.getByText('北京今天晴。').last()).toBeVisible();
+
+    // Exit playback and return to live connected state
+    await page.getByRole('button', { name: 'Exit Playback' }).click();
+    await expect(page.getByText('Connected')).toBeVisible();
+    await expect(page.getByLabel('Playback timeline')).toBeHidden();
 
     expect(pageErrors).toEqual([]);
   });

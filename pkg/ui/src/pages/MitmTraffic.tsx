@@ -4,7 +4,7 @@ import { TrafficEvent } from '../contexts/SSEContext';
 import { TrafficHeader, TrafficControls, TrafficItem } from '../components/mitm';
 
 function MitmTraffic() {
-  const { events, isConnected, error, search, setSearch, clear, reconnect } = useTraffic();
+  const { events, isConnected, isPlayback, error, search, setSearch, clear, reconnect } = useTraffic();
   const [bodyToggleVer, setBodyToggleVer] = useState(0);
   const [bodyExpanded, setBodyExpanded] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
@@ -21,7 +21,7 @@ function MitmTraffic() {
   return (
     <div className="tab-section flex-1 min-h-0 flex flex-col">
       <TrafficHeader
-        isConnected={isConnected}
+        isConnected={isConnected || isPlayback}
         error={error}
         eventCount={events.length}
         bodyExpanded={bodyExpanded}
@@ -45,7 +45,7 @@ function MitmTraffic() {
         </div>
         <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto">
           <div className="p-4">
-            {!isConnected && !error && (
+            {!isConnected && !isPlayback && !error && (
               <div className="text-center py-12">
                 <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-bg-100 mb-4">
                   <svg className="w-6 h-6 text-bg-400 animate-spin" fill="none" viewBox="0 0 24 24">
@@ -66,7 +66,7 @@ function MitmTraffic() {
                 <p className="text-red-500 font-medium">Error: {error}</p>
               </div>
             )}
-            {isConnected && events.length === 0 && (
+            {(isConnected || isPlayback) && events.length === 0 && (
               <div className="text-center py-12">
                 <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-bg-100 mb-4">
                   <svg className="w-6 h-6 text-bg-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">

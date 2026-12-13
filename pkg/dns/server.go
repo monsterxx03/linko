@@ -22,6 +22,7 @@ type DNSServer struct {
 	cancel         context.CancelFunc
 	statsCollector *DNSStatsCollector
 	clearOSCache   func()
+	forceIPv4      bool
 }
 
 // NewDNSServer creates a new DNS server
@@ -35,7 +36,14 @@ func NewDNSServer(addr string, splitter *DNSSplitter, cache *DNSCache) *DNSServe
 		cancel:         cancel,
 		statsCollector: NewDNSStatsCollector(),
 		clearOSCache:   clearDNSCache,
+		forceIPv4:      true,
 	}
+}
+
+// SetForceIPv4 controls whether AAAA (IPv6) DNS queries receive an empty
+// NOERROR reply instead of querying upstream, forcing clients onto IPv4.
+func (s *DNSServer) SetForceIPv4(enabled bool) {
+	s.forceIPv4 = enabled
 }
 
 // Start starts the DNS server (UDP only for transparent proxy)
@@ -117,6 +125,15 @@ func (s *DNSServer) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 		Domain:    domain,
 		QueryType: queryType,
 		Timestamp: startTime,
+	}
+
+	if s.forceIPv4 && r.Question[0].Qtype == dns.TypeAAAA {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Authoritative = true
+		queryRecord.Success = true
+		_ = w.WriteMsg(resp)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)

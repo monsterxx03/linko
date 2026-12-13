@@ -332,6 +332,7 @@ export default function Conversations() {
     currentConversationId,
     setCurrentConversationId,
     isConnected,
+    isPlayback,
     error,
     clear,
     reconnect,
@@ -345,7 +346,7 @@ export default function Conversations() {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      {(error || !isConnected) && (
+      {!isPlayback && (error || !isConnected) && (
         <div
           className={`mb-3 px-4 py-2.5 rounded-xl border flex items-center justify-between text-sm ${
             error

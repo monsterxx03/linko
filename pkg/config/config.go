@@ -81,6 +81,9 @@ type FirewallConfig struct {
 	// Enable SSH redirect (TCP 22 -> proxy)
 	RedirectSSH bool `mapstructure:"redirect_ssh" yaml:"redirect_ssh"`
 
+	// Force IPv4 by blocking AAAA DNS queries and rejecting IPv6 on redirected ports
+	ForceIPv4 bool `mapstructure:"force_ipv4" yaml:"force_ipv4"`
+
 	// ForceProxyHosts is a list of domains or IPs that should always be proxied
 	// These hosts will not be added to the reserved list and will always be redirected
 	ForceProxyHosts []string `mapstructure:"force_proxy_hosts" yaml:"force_proxy_hosts"`
@@ -189,6 +192,7 @@ func DefaultConfig() *Config {
 			RedirectHTTP:  true,
 			RedirectHTTPS: true,
 			RedirectSSH:   false,
+			ForceIPv4:     true,
 		},
 		Upstream: UpstreamConfig{
 			Enable:   true,

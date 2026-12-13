@@ -11,6 +11,7 @@ import (
 	"github.com/monsterxx03/linko/pkg/dns"
 	"github.com/monsterxx03/linko/pkg/mitm"
 	"github.com/monsterxx03/linko/pkg/proxy"
+	"github.com/monsterxx03/linko/pkg/record"
 )
 
 // ServerConfig 通用服务器配置
@@ -18,9 +19,11 @@ type ServerConfig struct {
 	DNSSplitter    *dns.DNSSplitter
 	DNSCache       *dns.DNSCache
 	RedirectOption proxy.RedirectOption
-	SkipCN         bool // 是否跳过中国IP分流
-	ForceMITM      bool // 强制启用 MITM（用于 mitm 命令）
-	EnableDNS      bool // 是否启用 DNS 服务器
+	SkipCN         bool   // 是否跳过中国IP分流
+	ForceMITM      bool   // 强制启用 MITM（用于 mitm 命令）
+	EnableDNS      bool   // 是否启用 DNS 服务器
+	RecordPath     string // 可选：启动时直接录制到的文件路径
+	RecordRaw      bool   // 可选：录制时保留敏感请求头原文
 }
 
 // RunServer 通用服务器启动函数
@@ -60,8 +63,9 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 
 	// 启动 DNS 服务器
 	if sc.EnableDNS {
-		slog.Info("starting DNS server", "address", cfg.DNS.ListenAddr)
+		slog.Info("starting DNS server", "address", cfg.DNS.ListenAddr, "force_ipv4", sc.RedirectOption.ForceIPv4)
 		dnsServer = dns.NewDNSServer(cfg.DNS.ListenAddr, sc.DNSSplitter, sc.DNSCache)
+		dnsServer.SetForceIPv4(sc.RedirectOption.ForceIPv4)
 		if err := dnsServer.Start(); err != nil {
 			return err
 		}
@@ -101,19 +105,42 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 	}
 
 	// 启动 Admin 服务器
+	var eventBus *mitm.EventBus
+	var llmEventBus *mitm.EventBus
+	if mitmManager != nil {
+		eventBus = mitmManager.GetEventBus()
+		llmEventBus = mitmManager.GetLLMEventBus()
+		admin.ConfigureEventBusSerializers(eventBus, llmEventBus)
+	}
+
 	if cfg.Admin.Enable {
 		slog.Info("starting admin server", "address", cfg.Admin.ListenAddr)
-		var eventBus *mitm.EventBus
-		var llmEventBus *mitm.EventBus
-		if mitmManager != nil {
-			eventBus = mitmManager.GetEventBus()
-			llmEventBus = mitmManager.GetLLMEventBus()
-		}
 		adminServer = admin.NewAdminServer(cfg.Admin.ListenAddr, cfg.Admin.UIPath, cfg.Admin.UIEmbed, dnsServer, eventBus, llmEventBus)
 		if err := adminServer.Start(); err != nil {
 			return err
 		}
 		defer adminServer.Stop()
+	}
+
+	// 启动命令行指定的单文件录制
+	if sc.RecordPath != "" {
+		if mitmManager == nil {
+			slog.Warn("recording requested but MITM is disabled")
+		} else {
+			rec := record.NewBusRecorder(eventBus, llmEventBus)
+			if err := rec.Start(sc.RecordPath, !sc.RecordRaw); err != nil {
+				return err
+			}
+			slog.Info("recording traffic and LLM events", "output", sc.RecordPath, "masked", !sc.RecordRaw)
+			defer func() {
+				st, err := rec.Stop()
+				if err != nil {
+					slog.Warn("failed to close recording file", "output", sc.RecordPath, "error", err)
+					return
+				}
+				slog.Info("recording saved", "output", sc.RecordPath, "events", st.EventCount)
+			}()
+		}
 	}
 
 	// 设置防火墙规则

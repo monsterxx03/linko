@@ -128,6 +128,7 @@ type firewallRuleData struct {
 	ForceProxyIPs  []string
 	RedirectDNS    bool
 	RedirectPorts  []int // 通用重定向端口列表: 80(HTTP), 443(HTTPS), 22(SSH)
+	ForceIPv4      bool
 	MITMGID        int
 	ExtIf          string // 动态检测的默认网络接口
 }
@@ -166,6 +167,12 @@ rdr pass on $lo_if inet proto tcp from $ext_if to any port { {{range $i, $port :
 pass out proto tcp from any to <{{.ForceTableName}}> tag FORCE_PROXY
 
 # Filtering rules (must come after translation)
+{{if and .ForceIPv4 .RedirectPorts}}
+block return-rst out quick on $ext_if inet6 proto tcp from any to any port { {{range $i, $port := .RedirectPorts}}{{if $i}}, {{end}}{{$port}}{{end}} } group != {{.MITMGID}}
+{{end}}
+{{if and .ForceIPv4 .RedirectDNS}}
+block return out quick on $ext_if inet6 proto { udp, tcp } from any to any port 53 group != {{.MITMGID}}
+{{end}}
 {{if .RedirectDNS}}
 pass out on $ext_if route-to $lo_if inet proto udp from $ext_if to any port 53 group != {{.MITMGID}}
 {{end}}
@@ -174,7 +181,7 @@ pass out on $ext_if route-to $lo_if inet proto udp from $ext_if to any port 53 g
 pass out on $ext_if route-to $lo_if inet proto tcp from $ext_if to any port { {{range $i, $port := .RedirectPorts}}{{if $i}}, {{end}}{{$port}}{{end}} } group != {{.MITMGID}} keep state
 {{end}}
 
-pass out proto udp from any to { {{range $i, $ip := .CNDNS}}{{if $i}}, {{end}}{{$ip}}{{end}} } port 53 # skip cn dns
+pass out quick proto udp from any to { {{range $i, $ip := .CNDNS}}{{if $i}}, {{end}}{{$ip}}{{end}} } port 53 group = {{.MITMGID}} # skip cn dns for linko itself
 pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
 `
 
@@ -188,6 +195,7 @@ pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
 		ForceProxyIPs:  forceProxyIPs,
 		RedirectDNS:    d.fm.redirectOpt.RedirectDNS,
 		RedirectPorts:  redirectPorts,
+		ForceIPv4:      d.fm.redirectOpt.ForceIPv4,
 		MITMGID:        d.fm.mitmGID,
 		ExtIf:          d.getDefaultInterface(),
 	}
@@ -299,7 +307,10 @@ func (d *darwinFirewallManager) enablePf() error {
 // all existing connections will be re-established and match our rdr rules.
 func (d *darwinFirewallManager) killPfStates() {
 	if _, stderr, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-k", "0.0.0.0/0"); err != nil {
-		slog.Warn("failed to kill pf states", "error", err, "stderr", stderr)
+		slog.Warn("failed to kill IPv4 pf states", "error", err, "stderr", stderr)
+	}
+	if _, stderr, err := d.runCmd(context.Background(), "", "sudo", "pfctl", "-k", "::/0"); err != nil {
+		slog.Warn("failed to kill IPv6 pf states", "error", err, "stderr", stderr)
 	} else {
 		slog.Info("killed all pf states, connections will re-establish through proxy")
 	}

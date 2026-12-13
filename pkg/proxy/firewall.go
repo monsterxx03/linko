@@ -35,6 +35,9 @@ type RedirectOption struct {
 
 	// Enable SSH redirect (TCP 22 -> proxy)
 	RedirectSSH bool
+
+	// Reject IPv6 TCP connections on redirected ports so clients fall back to IPv4
+	ForceIPv4 bool
 }
 
 type FirewallManager struct {

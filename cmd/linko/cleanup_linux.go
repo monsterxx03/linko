@@ -37,6 +37,7 @@ func runCleanup(cmd *cobra.Command, args []string) {
 	} else {
 		fmt.Println("  OK: nftables table deleted")
 	}
+	_ = exec.CommandContext(ctx1, "sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
 
 	// Step 2: Remove config file
 	fmt.Println("Removing config file...")

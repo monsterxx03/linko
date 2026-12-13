@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/monsterxx03/linko/pkg/config"
 	"github.com/monsterxx03/linko/pkg/dns"
@@ -13,8 +14,11 @@ import (
 )
 
 var (
-	configPath string
-	logLevel   string
+	configPath     string
+	logLevel       string
+	serveForceIPv4 bool
+	serveRecordOut string
+	serveRecordRaw bool
 )
 
 var serveCmd = &cobra.Command{
@@ -41,6 +45,11 @@ func runServer(cmd *cobra.Command, args []string) {
 		cfg.Server.LogLevel = logLevel
 	}
 
+	if err := syscall.Setgid(cfg.MITM.GID); err != nil {
+		slog.Error("failed to set gid", "gid", cfg.MITM.GID, "error", err)
+		os.Exit(1)
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: parseLogLevel(cfg.Server.LogLevel),
 	}))
@@ -56,16 +65,24 @@ func runServer(cmd *cobra.Command, args []string) {
 		upstreamClient,
 	)
 
+	forceIPv4 := cfg.Firewall.ForceIPv4
+	if cmd.Flags().Changed("force-ipv4") {
+		forceIPv4 = serveForceIPv4
+	}
+
 	sc := &ServerConfig{
 		DNSSplitter: dnsSplitter,
 		DNSCache:    dnsCache,
 		SkipCN:      true,
 		EnableDNS:   true,
+		RecordPath:  serveRecordOut,
+		RecordRaw:   serveRecordRaw,
 		RedirectOption: proxy.RedirectOption{
 			RedirectDNS:   cfg.Firewall.RedirectDNS,
 			RedirectHTTP:  cfg.Firewall.RedirectHTTP,
 			RedirectHTTPS: cfg.Firewall.RedirectHTTPS,
 			RedirectSSH:   cfg.Firewall.RedirectSSH,
+			ForceIPv4:     forceIPv4,
 		},
 	}
 
@@ -79,4 +96,6 @@ func init() {
 	defaultConfigPath := filepath.Join(config.GetConfigDir(), "linko.yaml")
 	serveCmd.Flags().StringVarP(&configPath, "config", "c", defaultConfigPath, "Configuration file path")
 	serveCmd.Flags().StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
+	serveCmd.Flags().BoolVar(&serveForceIPv4, "force-ipv4", true, "Force clients to fall back to IPv4 (drops AAAA DNS and rejects IPv6 on redirected ports)")
+	bindRecordFlags(serveCmd, &serveRecordOut, &serveRecordRaw)
 }

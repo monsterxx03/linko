@@ -151,3 +151,46 @@ func TestDNSStatsCollector_ResponseTimeSortZeroQueries(t *testing.T) {
 		t.Fatalf("unexpected response_time sort order: %+v", top)
 	}
 }
+
+func TestDNSServer_ForceIPv4DropsAAAA(t *testing.T) {
+	var upstreamCalled atomic.Bool
+	upstreamSrv, shutdown := startMockUDPDNSServer(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		upstreamCalled.Store(true)
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Answer = append(resp.Answer, &dns.AAAA{
+			Hdr:  dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP("2001:db8::1"),
+		})
+		_ = w.WriteMsg(resp)
+	})
+	defer shutdown()
+
+	splitter := NewDNSSplitter([]string{upstreamSrv}, []string{upstreamSrv}, false, nil)
+	srv := NewDNSServer("127.0.0.1:0", splitter, nil)
+	defer srv.Stop()
+
+	req := new(dns.Msg)
+	req.SetQuestion("api.anthropic.com.", dns.TypeAAAA)
+
+	// Default ForceIPv4 = true returns empty NOERROR without querying upstream.
+	rw := &mockDNSResponseWriter{}
+	srv.ServeDNS(rw, req)
+	if upstreamCalled.Load() {
+		t.Fatal("upstream DNS should not be called for AAAA when forceIPv4 is true")
+	}
+	if rw.msg == nil || rw.msg.Rcode != dns.RcodeSuccess || len(rw.msg.Answer) != 0 {
+		t.Fatalf("unexpected AAAA reply when forceIPv4=true: %+v", rw.msg)
+	}
+
+	// Disabling ForceIPv4 forwards AAAA upstream normally.
+	srv.SetForceIPv4(false)
+	rw2 := &mockDNSResponseWriter{}
+	srv.ServeDNS(rw2, req)
+	if !upstreamCalled.Load() {
+		t.Fatal("expected upstream DNS to be called when forceIPv4 is false")
+	}
+	if rw2.msg == nil || len(rw2.msg.Answer) != 1 {
+		t.Fatalf("expected AAAA answer when forceIPv4=false, got %+v", rw2.msg)
+	}
+}

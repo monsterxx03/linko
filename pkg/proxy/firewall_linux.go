@@ -123,6 +123,9 @@ func (l *linuxFirewallManager) SetupFirewallRules() error {
 	l.flushConntrack()
 
 	slog.Info("nftables firewall rules setup complete")
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -135,6 +138,7 @@ type nftablesRuleData struct {
 	ForceProxyIPs []string
 	RedirectDNS   bool
 	RedirectPorts []int
+	ForceIPv4     bool
 }
 
 func (l *linuxFirewallManager) renderNftablesConfig(
@@ -241,6 +245,22 @@ table ip linko {
         {{- end }}
     }
 }
+{{if and .ForceIPv4 (or .RedirectPorts .RedirectDNS)}}
+table ip6 linko_v6 {
+    chain output_filter {
+        type filter hook output priority 0; policy accept;
+        socket cgroupv2 level 1 "/linko" accept
+        ip6 daddr ::1 accept
+        {{- if .RedirectDNS }}
+        udp dport 53 counter reject with icmpv6 type adm-prohibited
+        tcp dport 53 counter reject with tcp reset
+        {{- end }}
+        {{- if .RedirectPorts }}
+        tcp dport { {{ range $i, $port := .RedirectPorts }}{{ if $i }}, {{ end }}{{ $port }}{{ end }} } counter reject with tcp reset
+        {{- end }}
+    }
+}
+{{end}}
 `
 
 	data := nftablesRuleData{
@@ -251,6 +271,7 @@ table ip linko {
 		ForceProxyIPs: forceProxyIPs,
 		RedirectDNS:   l.fm.redirectOpt.RedirectDNS,
 		RedirectPorts: redirectPorts,
+		ForceIPv4:     l.fm.redirectOpt.ForceIPv4,
 	}
 
 	var buf bytes.Buffer
@@ -272,6 +293,9 @@ func (l *linuxFirewallManager) ensureIPForward() error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("enable ip_forward: %w", err)
 	}
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -290,6 +314,9 @@ func (l *linuxFirewallManager) writeNftConfig(config string) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("write %s: %w\nstderr: %s", nftConfPath, err, stderr.String())
 	}
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -303,6 +330,9 @@ func (l *linuxFirewallManager) ensureNftDir() error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("create /etc/nftables: %w\nstderr: %s", err, stderr.String())
 	}
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -335,6 +365,9 @@ func (l *linuxFirewallManager) checkNftablesNatSupport() error {
 	}
 
 	slog.Debug("nftables DNAT support verified")
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -359,6 +392,9 @@ func (l *linuxFirewallManager) ensureNftTable() error {
 		return fmt.Errorf("nft flush table ip linko: %w\nstderr: %s", err, stderr.String())
 	}
 
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -370,6 +406,9 @@ func (l *linuxFirewallManager) applyNftConfig() error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("nft -f %s: %w\nstderr: %s", nftConfPath, err, stderr.String())
 	}
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 
@@ -434,6 +473,7 @@ func (l *linuxFirewallManager) CleanupFirewallRules() error {
 		// Table may not exist — that's fine
 		slog.Debug("nft delete table (may be already gone)", "error", err)
 	}
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
 
 	// Remove the config file
 	_ = exec.Command("sudo", "rm", "-f", nftConfPath).Run()
@@ -444,6 +484,9 @@ func (l *linuxFirewallManager) CleanupFirewallRules() error {
 	CleanupLinkoCgroup()
 
 	slog.Info("nftables firewall rules cleaned up")
+	// Clean up optional IPv6 reject table before re-applying ruleset.
+	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+
 	return nil
 }
 

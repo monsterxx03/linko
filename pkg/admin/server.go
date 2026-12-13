@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/monsterxx03/linko/pkg/dns"
 	"github.com/monsterxx03/linko/pkg/mitm"
+	"github.com/monsterxx03/linko/pkg/record"
 	"github.com/monsterxx03/linko/pkg/ui"
 )
 
@@ -26,6 +31,8 @@ type AdminServer struct {
 	dnsServer   *dns.DNSServer
 	eventBus    *mitm.EventBus
 	llmEventBus *mitm.EventBus
+	recorder    *record.BusRecorder
+	recordMu    sync.Mutex
 }
 
 type StatsResponse struct {
@@ -34,15 +41,19 @@ type StatsResponse struct {
 	Data    map[string]any `json:"data"`
 }
 
-func NewAdminServer(addr string, uiPath string, uiEmbed bool, dnsServer *dns.DNSServer, eventBus *mitm.EventBus, llmEventBus *mitm.EventBus) *AdminServer {
-	// Register SSE serializers so each event is serialized exactly once at
-	// publish time, regardless of subscriber count.
+// ConfigureEventBusSerializers registers SSE-compatible event serializers on
+// the traffic and LLM event buses so events are encoded once at publish time.
+func ConfigureEventBusSerializers(eventBus *mitm.EventBus, llmEventBus *mitm.EventBus) {
 	if eventBus != nil {
 		eventBus.SetSerializer(serializeTrafficEvent)
 	}
 	if llmEventBus != nil {
 		llmEventBus.SetSerializer(serializeLLMEvent)
 	}
+}
+
+func NewAdminServer(addr string, uiPath string, uiEmbed bool, dnsServer *dns.DNSServer, eventBus *mitm.EventBus, llmEventBus *mitm.EventBus) *AdminServer {
+	ConfigureEventBusSerializers(eventBus, llmEventBus)
 	return &AdminServer{
 		addr:        addr,
 		uiPath:      uiPath,
@@ -50,6 +61,7 @@ func NewAdminServer(addr string, uiPath string, uiEmbed bool, dnsServer *dns.DNS
 		dnsServer:   dnsServer,
 		eventBus:    eventBus,
 		llmEventBus: llmEventBus,
+		recorder:    record.NewBusRecorder(eventBus, llmEventBus),
 	}
 }
 
@@ -108,6 +120,12 @@ func (s *AdminServer) Start() error {
 	// LLM conversation SSE endpoint
 	mux.HandleFunc("/api/llm/conversation/sse", s.handleLLMConversationSSE)
 
+	// Recording control & download endpoints
+	mux.HandleFunc("/api/record/status", s.handleRecordStatus)
+	mux.HandleFunc("/api/record/start", s.handleRecordStart)
+	mux.HandleFunc("/api/record/stop", s.handleRecordStop)
+	mux.HandleFunc("/api/record/download", s.handleRecordDownload)
+
 	s.server = &http.Server{
 		Handler: mux,
 	}
@@ -123,6 +141,9 @@ func (s *AdminServer) Start() error {
 }
 
 func (s *AdminServer) Stop() {
+	if s.recorder != nil {
+		s.recorder.Cleanup()
+	}
 	if s.server != nil {
 		s.server.Close()
 	}
@@ -293,7 +314,12 @@ func (s *AdminServer) serveSSEStream(w http.ResponseWriter, r *http.Request, bus
 		return
 	}
 
-	subscriber := bus.SubscribeWithName(subscriberName)
+	var subscriber *mitm.Subscriber
+	if r.URL.Query().Get("live") == "1" {
+		subscriber = bus.SubscribeLiveWithName(subscriberName)
+	} else {
+		subscriber = bus.SubscribeWithName(subscriberName)
+	}
 	defer bus.Unsubscribe(subscriber)
 
 	welcomeMsg := "event: welcome\ndata: {\"message\":\"" + welcomeText + "\"}\n\n"
@@ -321,4 +347,118 @@ func (s *AdminServer) serveSSEStream(w http.ResponseWriter, r *http.Request, bus
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *AdminServer) writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *AdminServer) handleRecordStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.recorder == nil {
+		s.writeServiceUnavailable(w, "recorder not initialized")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.recorder.Status())
+}
+
+func (s *AdminServer) handleRecordStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.recorder == nil {
+		s.writeServiceUnavailable(w, "recorder not initialized")
+		return
+	}
+
+	reqBody := struct {
+		Masked *bool `json:"masked"`
+	}{}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&reqBody)
+	}
+	masked := true
+	if reqBody.Masked != nil {
+		masked = *reqBody.Masked
+	}
+
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
+
+	prev := s.recorder.Status()
+	if prev.Recording {
+		s.writeJSONError(w, http.StatusConflict, "recording is already active")
+		return
+	}
+	if prev.HasFile && prev.FilePath != "" {
+		_ = os.Remove(prev.FilePath)
+	}
+
+	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("linko-recording-%d.linko.jsonl", time.Now().UnixNano()))
+	if err := s.recorder.Start(outPath, masked); err != nil {
+		s.writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.recorder.Status())
+}
+
+func (s *AdminServer) handleRecordStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.recorder == nil {
+		s.writeServiceUnavailable(w, "recorder not initialized")
+		return
+	}
+
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
+
+	st, err := s.recorder.Stop()
+	if err != nil {
+		s.writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, st)
+}
+
+func (s *AdminServer) handleRecordDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.recorder == nil {
+		s.writeServiceUnavailable(w, "recorder not initialized")
+		return
+	}
+
+	st := s.recorder.Status()
+	if st.Recording {
+		s.writeJSONError(w, http.StatusConflict, "stop recording before downloading")
+		return
+	}
+	if !st.HasFile || st.FilePath == "" {
+		s.writeJSONError(w, http.StatusNotFound, "no recording available")
+		return
+	}
+
+	f, err := os.Open(st.FilePath)
+	if err != nil {
+		s.writeJSONError(w, http.StatusNotFound, "recording file missing")
+		return
+	}
+	defer f.Close()
+
+	filename := fmt.Sprintf("linko-recording-%s.linko.jsonl", st.StartedAt.Local().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }

@@ -12,7 +12,7 @@ func TestLinuxFirewallManager_RenderNftablesConfig(t *testing.T) {
 		"9890",
 		"6363",
 		[]string{"223.5.5.5", "2400:3200::1", "114.114.114.114"},
-		RedirectOption{RedirectDNS: true, RedirectHTTP: true, RedirectHTTPS: true},
+		RedirectOption{RedirectDNS: true, RedirectHTTP: true, RedirectHTTPS: true, ForceIPv4: true},
 		[]string{"10.20.0.0/16"},
 		nil,
 		8001,
@@ -27,6 +27,9 @@ func TestLinuxFirewallManager_RenderNftablesConfig(t *testing.T) {
 
 	for _, want := range []string{
 		`table ip linko`,
+		`table ip6 linko_v6`,
+		`udp dport 53 counter reject with icmpv6 type adm-prohibited`,
+		`counter reject with tcp reset`,
 		`223.5.5.5`,
 		`114.114.114.114`,
 		`10.20.0.0/16`,

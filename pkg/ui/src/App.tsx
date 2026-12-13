@@ -1,7 +1,17 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback, type ChangeEvent } from 'react';
 import MitmTraffic from './pages/MitmTraffic';
 import Conversations from './pages/Conversations';
 import { SSEProvider, useSSEContext } from './contexts/SSEContext';
+import { PlaybackBar } from './components/PlaybackBar';
+import {
+  downloadServerRecording,
+  fetchRecordStatus,
+  formatPlaybackTime,
+  parseRecordingJSONL,
+  startServerRecording,
+  stopServerRecording,
+  type RecordStatus,
+} from './utils/recording';
 
 type Tab = 'mitm' | 'conversations';
 
@@ -14,7 +24,27 @@ function getTabFromHash(): Tab {
 
 function AppContent() {
   const [activeTab, setActiveTab] = useState<Tab>(getTabFromHash);
-  const { isTrafficConnected, isLLMConnected } = useSSEContext();
+  const {
+    isTrafficConnected,
+    isLLMConnected,
+    playback,
+    startPlayback,
+    togglePlayback,
+    seekPlayback,
+    setPlaybackSpeed,
+    exitPlayback,
+  } = useSSEContext();
+
+  const [recordStatus, setRecordStatus] = useState<RecordStatus>({
+    recording: false,
+    event_count: 0,
+    duration_ms: 0,
+    masked: true,
+    has_file: false,
+  });
+  const [recordBusy, setRecordBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 从 URL hash 同步状态
   useEffect(() => {
@@ -24,6 +54,68 @@ function AppContent() {
     window.addEventListener('hashchange', handleHashChange);
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
+
+  // Fetch initial recording status once
+  useEffect(() => {
+    fetchRecordStatus()
+      .then(setRecordStatus)
+      .catch(() => {
+        // Ignore if running in static/non-recording environment
+      });
+  }, []);
+
+  // Poll recording progress only while actively recording
+  useEffect(() => {
+    if (!recordStatus.recording) return;
+    const timer = setInterval(() => {
+      fetchRecordStatus().then(setRecordStatus).catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [recordStatus.recording]);
+
+  const handleToggleRecording = useCallback(async () => {
+    if (recordBusy) return;
+    setRecordBusy(true);
+    setActionError(null);
+    try {
+      if (recordStatus.recording) {
+        const stopped = await stopServerRecording();
+        setRecordStatus(stopped);
+        if (stopped.has_file) {
+          await downloadServerRecording();
+        }
+      } else {
+        const started = await startServerRecording(true);
+        setRecordStatus(started);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Recording action failed');
+    } finally {
+      setRecordBusy(false);
+    }
+  }, [recordBusy, recordStatus.recording]);
+
+  const handleOpenRecordingClick = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleFileChange = useCallback(
+    async (e: ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      setActionError(null);
+      try {
+        const text = await file.text();
+        const parsed = parseRecordingJSONL(text);
+        startPlayback(parsed, file.name);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Invalid recording file');
+      }
+    },
+    [startPlayback],
+  );
 
   const switchTab = (tab: Tab) => {
     setActiveTab(tab);
@@ -79,18 +171,87 @@ function AppContent() {
                 </li>
               </ul>
               <span className="w-px h-6 bg-bg-200" />
+              <div className="flex items-center gap-2">
+                {!playback.active && (
+                  <button
+                    type="button"
+                    disabled={recordBusy}
+                    onClick={handleToggleRecording}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      recordStatus.recording
+                        ? 'bg-red-50 border-red-300 text-red-700 hover:bg-red-100'
+                        : 'bg-white border-bg-300 text-bg-700 hover:bg-bg-100'
+                    }`}
+                    title={recordStatus.recording ? 'Stop recording and download file' : 'Start recording traffic and LLM events'}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        recordStatus.recording ? 'bg-red-500 animate-pulse' : 'bg-red-400'
+                      }`}
+                    />
+                    {recordStatus.recording
+                      ? `Stop (${recordStatus.event_count} · ${formatPlaybackTime(recordStatus.duration_ms)})`
+                      : 'Record'}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleOpenRecordingClick}
+                  disabled={recordStatus.recording}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-bg-300 bg-white text-bg-700 hover:bg-bg-100 disabled:opacity-50 transition-colors"
+                  title="Load a .linko.jsonl recording file for timeline playback"
+                >
+                  Open Recording
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".jsonl,.json"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </div>
+              <span className="w-px h-6 bg-bg-200" />
               <div className="flex items-center gap-2 text-sm text-bg-600">
                 <div
                   className={`w-2 h-2 rounded-full ${
-                    isCurrentConnected ? 'bg-emerald-500' : 'bg-amber-400 animate-pulse'
+                    playback.active
+                      ? 'bg-amber-500'
+                      : isCurrentConnected
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-400 animate-pulse'
                   }`}
                 />
-                <span>{isCurrentConnected ? 'Connected' : 'Connecting...'}</span>
+                <span>
+                  {playback.active ? 'Playback' : isCurrentConnected ? 'Connected' : 'Connecting...'}
+                </span>
               </div>
             </div>
           </div>
         </div>
       </header>
+
+      <PlaybackBar
+        playback={playback}
+        onTogglePlay={togglePlayback}
+        onSeek={seekPlayback}
+        onSpeedChange={setPlaybackSpeed}
+        onExit={exitPlayback}
+      />
+
+      {actionError && (
+        <div className="bg-red-50 border-b border-red-200 px-6 py-2 flex items-center justify-between text-xs text-red-700 flex-shrink-0">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-red-500 hover:text-red-700 font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden px-6 py-6">

@@ -5,7 +5,13 @@ import React, {
   useState,
   useMemo,
   useCallback,
+  useRef,
 } from "react";
+import type {
+  ParsedRecording,
+  PlaybackSpeed,
+  RecordedEvent,
+} from "../utils/recording";
 
 // Traffic Event types
 export interface TrafficEvent {
@@ -547,6 +553,28 @@ class LLMConversationStore {
   }
 }
 
+export interface PlaybackState {
+  active: boolean;
+  filename: string;
+  playing: boolean;
+  speed: PlaybackSpeed;
+  currentMs: number;
+  totalMs: number;
+  appliedEvents: number;
+  totalEvents: number;
+}
+
+const INACTIVE_PLAYBACK: PlaybackState = {
+  active: false,
+  filename: "",
+  playing: false,
+  speed: 1,
+  currentMs: 0,
+  totalMs: 0,
+  appliedEvents: 0,
+  totalEvents: 0,
+};
+
 // SSE Context interface
 interface SSEContextType {
   trafficAllEvents$: StoreObservable<TrafficEvent[]>;
@@ -559,6 +587,12 @@ interface SSEContextType {
   trafficError: string | null;
   isLLMConnected: boolean;
   llmError: string | null;
+  playback: PlaybackState;
+  startPlayback: (recording: ParsedRecording, filename: string) => void;
+  togglePlayback: () => void;
+  seekPlayback: (offsetMs: number) => void;
+  setPlaybackSpeed: (speed: PlaybackSpeed) => void;
+  exitPlayback: () => void;
 }
 
 const SSEContext = createContext<SSEContextType | null>(null);
@@ -572,6 +606,7 @@ export function SSEProvider({ children }: SSEProviderProps) {
   const [trafficError, setTrafficError] = useState<string | null>(null);
   const [isLLMConnected, setIsLLMConnected] = useState(false);
   const [llmError, setLLMError] = useState<string | null>(null);
+  const [playback, setPlayback] = useState<PlaybackState>(INACTIVE_PLAYBACK);
 
   const trafficStore = useMemo(() => new TrafficEventStore(2000), []);
   const trafficAllEvents$ = trafficStore.allEventsObservable;
@@ -584,21 +619,72 @@ export function SSEProvider({ children }: SSEProviderProps) {
   const trafficConnection = useMemo(() => new SharedSSEConnection(), []);
   const llmConnection = useMemo(() => new SharedSSEConnection(), []);
 
-  const reconnectTraffic = useCallback(
-    () => trafficConnection.reconnect(),
-    [trafficConnection],
+  const isPlaybackRef = useRef(false);
+  const recordedEventsRef = useRef<RecordedEvent[]>([]);
+  const cursorRef = useRef(0);
+  const currentMsRef = useRef(0);
+  const totalMsRef = useRef(0);
+  const speedRef = useRef<PlaybackSpeed>(1);
+
+  const applyRecordedEvent = useCallback(
+    (ev: RecordedEvent) => {
+      if (ev.channel === "traffic") {
+        trafficStore.addEvent(ev.data as TrafficEvent);
+        return;
+      }
+      if (ev.event === "llm_message") {
+        llmStore.handleMessage(ev.data as LLMMessageEvent);
+      } else if (ev.event === "llm_token") {
+        llmStore.handleToken(ev.data as LLMTokenEvent);
+      } else if (ev.event === "conversation") {
+        llmStore.handleConversationUpdate(ev.data as ConversationUpdateEvent);
+      }
+    },
+    [trafficStore, llmStore],
   );
-  const reconnectLLM = useCallback(
-    () => llmConnection.reconnect(),
-    [llmConnection],
+
+  const applyEventsUpTo = useCallback(
+    (targetMs: number, fromScratch: boolean) => {
+      const events = recordedEventsRef.current;
+      if (fromScratch) {
+        trafficStore.clear();
+        llmStore.clear();
+        cursorRef.current = 0;
+      }
+      while (
+        cursorRef.current < events.length &&
+        events[cursorRef.current].offset_ms <= targetMs
+      ) {
+        applyRecordedEvent(events[cursorRef.current]);
+        cursorRef.current += 1;
+      }
+      currentMsRef.current = targetMs;
+    },
+    [applyRecordedEvent, trafficStore, llmStore],
   );
+
+  const reconnectTraffic = useCallback(() => {
+    if (!isPlaybackRef.current) {
+      trafficConnection.reconnect();
+    }
+  }, [trafficConnection]);
+
+  const reconnectLLM = useCallback(() => {
+    if (!isPlaybackRef.current) {
+      llmConnection.reconnect();
+    }
+  }, [llmConnection]);
 
   // Connect to traffic SSE
   useEffect(() => {
     trafficConnection.connect(
       "/api/mitm/traffic/sse",
       {
-        traffic: (data: unknown) => trafficStore.addEvent(data as TrafficEvent),
+        traffic: (data: unknown) => {
+          if (!isPlaybackRef.current) {
+            trafficStore.addEvent(data as TrafficEvent);
+          }
+        },
       },
       (connected, error) => {
         setIsTrafficConnected(connected);
@@ -614,12 +700,21 @@ export function SSEProvider({ children }: SSEProviderProps) {
     llmConnection.connect(
       "/api/llm/conversation/sse",
       {
-        llm_message: (data: unknown) =>
-          llmStore.handleMessage(data as LLMMessageEvent),
-        llm_token: (data: unknown) =>
-          llmStore.handleToken(data as LLMTokenEvent),
-        conversation: (data: unknown) =>
-          llmStore.handleConversationUpdate(data as ConversationUpdateEvent),
+        llm_message: (data: unknown) => {
+          if (!isPlaybackRef.current) {
+            llmStore.handleMessage(data as LLMMessageEvent);
+          }
+        },
+        llm_token: (data: unknown) => {
+          if (!isPlaybackRef.current) {
+            llmStore.handleToken(data as LLMTokenEvent);
+          }
+        },
+        conversation: (data: unknown) => {
+          if (!isPlaybackRef.current) {
+            llmStore.handleConversationUpdate(data as ConversationUpdateEvent);
+          }
+        },
       },
       (connected, error) => {
         setIsLLMConnected(connected);
@@ -629,6 +724,149 @@ export function SSEProvider({ children }: SSEProviderProps) {
 
     return () => llmConnection.disconnect();
   }, [llmConnection, llmStore]);
+
+  // Advance timeline playback while playing
+  useEffect(() => {
+    if (!playback.active || !playback.playing || playback.speed === 0) {
+      return;
+    }
+
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const deltaWall = now - lastTick;
+      lastTick = now;
+
+      const totalMs = totalMsRef.current;
+      const nextMs = Math.min(totalMs, currentMsRef.current + deltaWall * speedRef.current);
+      applyEventsUpTo(nextMs, false);
+
+      const applied = cursorRef.current;
+      const totalEvents = recordedEventsRef.current.length;
+      const done = applied >= totalEvents && nextMs >= totalMs;
+
+      setPlayback((prev) => ({
+        ...prev,
+        currentMs: nextMs,
+        appliedEvents: applied,
+        playing: done ? false : prev.playing,
+      }));
+    }, 30);
+
+    return () => clearInterval(timer);
+  }, [playback.active, playback.playing, playback.speed, applyEventsUpTo]);
+
+  const startPlayback = useCallback(
+    (recording: ParsedRecording, filename: string) => {
+      isPlaybackRef.current = true;
+      trafficConnection.disconnect();
+      llmConnection.disconnect();
+
+      recordedEventsRef.current = recording.events;
+      totalMsRef.current = recording.totalDurationMs;
+      speedRef.current = 1;
+
+      applyEventsUpTo(0, true);
+      const initialApplied = cursorRef.current;
+      const totalEvents = recording.events.length;
+      const doneAtStart = initialApplied >= totalEvents && recording.totalDurationMs === 0;
+
+      setPlayback({
+        active: true,
+        filename,
+        playing: !doneAtStart,
+        speed: 1,
+        currentMs: 0,
+        totalMs: recording.totalDurationMs,
+        appliedEvents: initialApplied,
+        totalEvents,
+      });
+    },
+    [trafficConnection, llmConnection, applyEventsUpTo],
+  );
+
+  const seekPlayback = useCallback(
+    (offsetMs: number) => {
+      if (!isPlaybackRef.current) return;
+      const clamped = Math.max(0, Math.min(totalMsRef.current, offsetMs));
+      applyEventsUpTo(clamped, true);
+      const applied = cursorRef.current;
+      const totalEvents = recordedEventsRef.current.length;
+      setPlayback((prev) => ({
+        ...prev,
+        currentMs: clamped,
+        appliedEvents: applied,
+        playing: applied >= totalEvents && clamped >= totalMsRef.current ? false : prev.playing,
+      }));
+    },
+    [applyEventsUpTo],
+  );
+
+  const togglePlayback = useCallback(() => {
+    if (!isPlaybackRef.current) return;
+    setPlayback((prev) => {
+      if (!prev.active) return prev;
+      if (prev.playing) {
+        return { ...prev, playing: false };
+      }
+      const atEnd = prev.appliedEvents >= prev.totalEvents && prev.currentMs >= prev.totalMs;
+      if (atEnd) {
+        applyEventsUpTo(0, true);
+        const initialApplied = cursorRef.current;
+        if (prev.speed === 0) {
+          applyEventsUpTo(prev.totalMs, true);
+          return {
+            ...prev,
+            currentMs: prev.totalMs,
+            appliedEvents: cursorRef.current,
+            playing: false,
+          };
+        }
+        return {
+          ...prev,
+          currentMs: 0,
+          appliedEvents: initialApplied,
+          playing: true,
+        };
+      }
+      return { ...prev, playing: true };
+    });
+  }, [applyEventsUpTo]);
+
+  const setPlaybackSpeed = useCallback(
+    (speed: PlaybackSpeed) => {
+      if (!isPlaybackRef.current) return;
+      speedRef.current = speed;
+      if (speed === 0) {
+        applyEventsUpTo(totalMsRef.current, true);
+        setPlayback((prev) => ({
+          ...prev,
+          speed: 0,
+          currentMs: totalMsRef.current,
+          appliedEvents: cursorRef.current,
+          playing: false,
+        }));
+        return;
+      }
+      setPlayback((prev) => ({ ...prev, speed }));
+    },
+    [applyEventsUpTo],
+  );
+
+  const exitPlayback = useCallback(() => {
+    isPlaybackRef.current = false;
+    recordedEventsRef.current = [];
+    cursorRef.current = 0;
+    currentMsRef.current = 0;
+    totalMsRef.current = 0;
+    speedRef.current = 1;
+    setPlayback(INACTIVE_PLAYBACK);
+
+    trafficStore.clear();
+    llmStore.clear();
+    trafficConnection.reconnect();
+    llmConnection.reconnect();
+  }, [trafficStore, llmStore, trafficConnection, llmConnection]);
 
   const value: SSEContextType = {
     trafficAllEvents$,
@@ -641,6 +879,12 @@ export function SSEProvider({ children }: SSEProviderProps) {
     trafficError,
     isLLMConnected,
     llmError,
+    playback,
+    startPlayback,
+    togglePlayback,
+    seekPlayback,
+    setPlaybackSpeed,
+    exitPlayback,
   };
 
   return <SSEContext.Provider value={value}>{children}</SSEContext.Provider>;

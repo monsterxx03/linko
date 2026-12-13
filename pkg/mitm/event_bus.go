@@ -147,9 +147,24 @@ const subscriberChannelSize = 100
 
 // Subscribe creates a new subscriber and returns it
 func (eb *EventBus) Subscribe() *Subscriber {
+	return eb.subscribe("", true)
+}
+
+// SubscribeWithName creates a new subscriber with a given name for logging
+func (eb *EventBus) SubscribeWithName(name string) *Subscriber {
+	return eb.subscribe(name, true)
+}
+
+// SubscribeLiveWithName creates a subscriber that receives only future events
+// published after subscription, skipping buffered history.
+func (eb *EventBus) SubscribeLiveWithName(name string) *Subscriber {
+	return eb.subscribe(name, false)
+}
+
+func (eb *EventBus) subscribe(name string, replayHistory bool) *Subscriber {
 	subscriber := &Subscriber{
 		ID:      time.Now().Format("20060102150405.000000") + "-sub",
-		Name:    "", // Name can be set by caller for logging
+		Name:    name,
 		Channel: make(chan *PublishedEvent, subscriberChannelSize),
 	}
 
@@ -161,25 +176,20 @@ func (eb *EventBus) Subscribe() *Subscriber {
 	//    goroutine sending after Subscribe returned could otherwise panic
 	//    with "send on closed channel" when a client disconnected early).
 	// When history exceeds the buffer, the oldest entries are dropped.
-	for _, ev := range eb.history {
-		select {
-		case subscriber.Channel <- ev:
-		default:
-			<-subscriber.Channel
-			subscriber.Channel <- ev
+	if replayHistory {
+		for _, ev := range eb.history {
+			select {
+			case subscriber.Channel <- ev:
+			default:
+				<-subscriber.Channel
+				subscriber.Channel <- ev
+			}
 		}
 	}
 
 	eb.subscribers[subscriber] = true
 	eb.mu.Unlock()
 
-	return subscriber
-}
-
-// SubscribeWithName creates a new subscriber with a given name for logging
-func (eb *EventBus) SubscribeWithName(name string) *Subscriber {
-	subscriber := eb.Subscribe()
-	subscriber.Name = name
 	return subscriber
 }
 
