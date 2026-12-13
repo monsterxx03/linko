@@ -12,6 +12,8 @@ import (
 	"github.com/monsterxx03/linko/pkg/config"
 )
 
+var defaultUpstreamTimeout = 15 * time.Second
+
 // UpstreamClient represents an upstream proxy client
 type UpstreamClient struct {
 	config config.UpstreamConfig
@@ -31,7 +33,7 @@ func NewUpstreamClient(config config.UpstreamConfig) *UpstreamClient {
 func (u *UpstreamClient) Connect(targetHost string, targetPort int) (net.Conn, error) {
 	if !u.config.Enable {
 		// Direct connection if upstream is disabled
-		return net.DialTimeout("tcp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort)), 15*time.Second)
+		return net.DialTimeout("tcp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort)), defaultUpstreamTimeout)
 	}
 
 	switch u.config.Type {
@@ -47,16 +49,18 @@ func (u *UpstreamClient) Connect(targetHost string, targetPort int) (net.Conn, e
 // connectSOCKS5 connects through SOCKS5 upstream proxy
 func (u *UpstreamClient) connectSOCKS5(targetHost string, targetPort int) (net.Conn, error) {
 	// Connect to SOCKS5 proxy
-	conn, err := net.DialTimeout("tcp", u.config.Addr, 15*time.Second)
+	conn, err := net.DialTimeout("tcp", u.config.Addr, defaultUpstreamTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to SOCKS5 proxy: %w", err)
 	}
 
+	_ = conn.SetDeadline(time.Now().Add(defaultUpstreamTimeout))
 	// SOCKS5 handshake
 	if err := u.socks5Handshake(conn, targetHost, targetPort); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("SOCKS5 handshake failed: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	return conn, nil
 }
@@ -92,6 +96,9 @@ func (u *UpstreamClient) socks5Handshake(conn net.Conn, targetHost string, targe
 		}
 	} else {
 		// Domain name
+		if len(targetHost) > 255 {
+			return fmt.Errorf("SOCKS5 target hostname too long: %d", len(targetHost))
+		}
 		addr = append(addr, 0x03)
 		addr = append(addr, byte(len(targetHost)))
 		addr = append(addr, []byte(targetHost)...)
@@ -107,13 +114,34 @@ func (u *UpstreamClient) socks5Handshake(conn net.Conn, targetHost string, targe
 		return err
 	}
 
-	// Read CONNECT response
-	connectResp := make([]byte, 10)
-	if _, err := io.ReadFull(conn, connectResp); err != nil {
+	// Read CONNECT response header: VER | REP | RSV | ATYP
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		return err
 	}
-	if connectResp[0] != 0x05 || connectResp[1] != 0x00 {
-		return fmt.Errorf("SOCKS5 CONNECT failed: %d", connectResp[1])
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		return fmt.Errorf("SOCKS5 CONNECT failed: %d", hdr[1])
+	}
+
+	// Consume BND.ADDR + BND.PORT according to ATYP so trailing bytes never
+	// leak into the relayed stream.
+	var addrLen int
+	switch hdr[3] {
+	case 0x01: // IPv4
+		addrLen = 4
+	case 0x04: // IPv6
+		addrLen = 16
+	case 0x03: // Domain name: 1-byte length prefix followed by name bytes
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return err
+		}
+		addrLen = int(lenBuf[0])
+	default:
+		return fmt.Errorf("unsupported SOCKS5 address type: %d", hdr[3])
+	}
+	if _, err := io.ReadFull(conn, make([]byte, addrLen+2)); err != nil {
+		return err
 	}
 
 	return nil
@@ -122,10 +150,12 @@ func (u *UpstreamClient) socks5Handshake(conn net.Conn, targetHost string, targe
 // connectHTTP connects through HTTP upstream proxy
 func (u *UpstreamClient) connectHTTP(targetHost string, targetPort int) (net.Conn, error) {
 	// Connect to HTTP proxy
-	conn, err := net.DialTimeout("tcp", u.config.Addr, 15*time.Second)
+	conn, err := net.DialTimeout("tcp", u.config.Addr, defaultUpstreamTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to HTTP proxy: %w", err)
 	}
+
+	_ = conn.SetDeadline(time.Now().Add(defaultUpstreamTimeout))
 
 	// Send CONNECT request
 	connectReq := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", targetHost, targetPort, targetHost, targetPort)
@@ -135,14 +165,29 @@ func (u *UpstreamClient) connectHTTP(targetHost string, targetPort int) (net.Con
 	}
 
 	// Read CONNECT response
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	if resp.StatusCode != 200 {
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
 		conn.Close()
 		return nil, fmt.Errorf("HTTP CONNECT failed: %d", resp.StatusCode)
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+
+	// Preserve any extra bytes read ahead into bufio.Reader (e.g. early TLS
+	// ServerHello in the same segment) by wrapping the connection.
+	if n := br.Buffered(); n > 0 {
+		leftover := make([]byte, n)
+		if _, err := io.ReadFull(br, leftover); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return &BufferedConn{Conn: conn, buffered: leftover}, nil
 	}
 
 	return conn, nil

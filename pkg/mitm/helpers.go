@@ -84,8 +84,17 @@ func isReadableTextType(contentType string) bool {
 }
 
 func decompressBody(body []byte, contentEncoding string, contentType string, logger *slog.Logger) []byte {
+	out, _ := decompressBodyWithStatus(body, contentEncoding, contentType, logger)
+	return out
+}
+
+// decompressBodyWithStatus decompresses body and reports whether plaintext was
+// produced (true when no encoding is set, or decompression succeeded / yielded
+// partial output for SSE). When it returns (body, false), callers must treat
+// the returned bytes as still-compressed raw data.
+func decompressBodyWithStatus(body []byte, contentEncoding string, contentType string, logger *slog.Logger) ([]byte, bool) {
 	if contentEncoding == "" {
-		return body
+		return body, true
 	}
 
 	// Check if it's SSE response
@@ -93,20 +102,22 @@ func decompressBody(body []byte, contentEncoding string, contentType string, log
 
 	// Only decompress if it's a readable text type or SSE response
 	if !isSSE && !isReadableTextType(contentType) {
-		return body
+		return body, false
 	}
 
 	var decompressed []byte
 	var err error
 
-	switch strings.ToLower(contentEncoding) {
+	switch strings.ToLower(strings.TrimSpace(contentEncoding)) {
 	case "gzip":
-		reader, err := gzip.NewReader(bytes.NewReader(body))
-		if err != nil {
+		reader, rErr := gzip.NewReader(bytes.NewReader(body))
+		if rErr != nil {
 			// Expected while a streamed gzip body is still shorter than its
 			// header (e.g. the first snapshot of a stream), so this is debug.
-			logger.Debug("Failed to create gzip reader", "error", err)
-			return body
+			if logger != nil {
+				logger.Debug("Failed to create gzip reader", "error", rErr)
+			}
+			return body, false
 		}
 		defer reader.Close()
 		decompressed, err = io.ReadAll(reader)
@@ -118,24 +129,26 @@ func decompressBody(body []byte, contentEncoding string, contentType string, log
 		reader := brotli.NewReader(bytes.NewReader(body))
 		decompressed, err = io.ReadAll(reader)
 	default:
-		return body
+		return body, false
 	}
 
 	if err != nil {
 		// For SSE, try to return whatever we managed to decompress
 		if isSSE {
 			if len(decompressed) > 0 {
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
+				if !errors.Is(err, io.ErrUnexpectedEOF) && logger != nil {
 					logger.Warn("Partial decompression for SSE", "contentEncoding", contentEncoding, "error", err)
 				}
-				return decompressed
+				return decompressed, true
 			}
 			// No decompressed data, return original
-			return body
+			return body, false
 		}
 		// For non-SSE, return original body on error
-		logger.Warn("Failed to decompress body", "contentEncoding", contentEncoding, "error", err)
-		return body
+		if logger != nil {
+			logger.Warn("Failed to decompress body", "contentEncoding", contentEncoding, "error", err)
+		}
+		return body, false
 	}
-	return decompressed
+	return decompressed, true
 }

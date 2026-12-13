@@ -22,6 +22,7 @@ type pendingHTTPResponse struct {
 	headers       []byte
 	contentLength int64
 	isSSE         bool
+	sseState      *pendingSSEState
 }
 
 // HTTPProcessorInterface defines the interface for HTTP message processing
@@ -59,9 +60,11 @@ type HTTPMessage struct {
 	RawBody         []byte
 	ContentEncoding string
 
-	decodeMu     sync.Mutex
-	bodyDecoded  bool
-	decodeLogger *slog.Logger
+	decodeMu         sync.Mutex
+	bodyDecoded      bool
+	bodyDecompressed bool
+	decodeLogger     *slog.Logger
+	sseState         *pendingSSEState
 }
 
 // DecodedBody returns the message body, decompressing it on first use when
@@ -81,10 +84,28 @@ func (m *HTTPMessage) DecodedBody() []byte {
 	defer m.decodeMu.Unlock()
 
 	if !m.bodyDecoded {
-		m.Body = decompressBody(m.RawBody, m.ContentEncoding, m.ContentType, m.decodeLogger)
+		if m.sseState != nil {
+			m.Body, m.bodyDecompressed = m.sseState.decodeUpTo(m.RawBody, m.ContentEncoding, m.ContentType, m.decodeLogger)
+		} else {
+			m.Body, m.bodyDecompressed = decompressBodyWithStatus(m.RawBody, m.ContentEncoding, m.ContentType, m.decodeLogger)
+		}
 		m.bodyDecoded = true
 	}
 	return m.Body
+}
+
+// HasDecodedBody reports whether the body returned by DecodedBody is plaintext
+// rather than raw compressed bytes falling back while a stream is incomplete.
+func (m *HTTPMessage) HasDecodedBody() bool {
+	if m.ContentEncoding == "" {
+		return true
+	}
+	if m.RawBody == nil {
+		return true
+	}
+	m.decodeMu.Lock()
+	defer m.decodeMu.Unlock()
+	return m.bodyDecompressed
 }
 
 // NewHTTPProcessor creates a new HTTPProcessor
@@ -205,10 +226,18 @@ func (p *HTTPProcessor) ProcessResponse(inputData []byte, requestID string) ([]b
 
 	headerLen := len(pending.headers)
 
-	// For SSE responses, always return accumulated data (don't consume it)
+	// For SSE responses, unframe only newly arrived bytes incrementally and
+	// return accumulated raw HTTP bytes for passthrough compatibility.
 	if pending.isSSE {
-		msg := p.buildResponseMessage(pending.data)
-		return pending.data, msg, false, nil
+		if pending.sseState == nil {
+			pending.sseState = newPendingSSEState(pending.headers, pending.data[headerLen:])
+		} else {
+			pending.sseState.appendRawInput(inputData)
+		}
+		if pending.sseState == nil {
+			return pending.data, nil, false, nil
+		}
+		return pending.data, pending.sseState.snapshotMsg(p.logger), false, nil
 	}
 
 	switch pending.contentLength {
@@ -259,6 +288,9 @@ func (p *HTTPProcessor) GetPendingMessage(requestID string) (*HTTPMessage, bool)
 	}
 	if val, exists := p.pendingResps.Load(requestID); exists {
 		pending := val.(*pendingHTTPResponse)
+		if pending.isSSE && pending.sseState != nil {
+			return pending.sseState.snapshotMsg(p.logger), true
+		}
 		msg := p.buildResponseMessage(pending.data)
 		return msg, true
 	}

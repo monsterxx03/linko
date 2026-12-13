@@ -1,6 +1,8 @@
 package mitm
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"github.com/monsterxx03/linko/pkg/mitm/llm"
 )
 
@@ -596,5 +599,193 @@ func TestLLMInspector_StreamingToolCallAcrossReads(t *testing.T) {
 		t.Errorf("arguments = %q, want %q", call.Function.Arguments, want)
 	}
 
+	assertLLMStateCleared(t, inspector, requestID)
+}
+
+func decodeLLMEvents(t *testing.T, sub *Subscriber) (tokens []llm.LLMTokenEvent, messages []llm.LLMMessageEvent) {
+	t.Helper()
+	for {
+		select {
+		case pe := <-sub.Channel:
+			if pe.Err != nil {
+				t.Fatalf("serialization error: %v", pe.Err)
+			}
+			var event TrafficEvent
+			if err := json.Unmarshal(pe.Data, &event); err != nil {
+				t.Fatalf("bad payload: %v", err)
+			}
+			raw, err := json.Marshal(event.Extra)
+			if err != nil {
+				t.Fatalf("re-marshal extra: %v", err)
+			}
+			switch event.Direction {
+			case "llm_token":
+				var ev llm.LLMTokenEvent
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					t.Fatalf("decode token: %v", err)
+				}
+				tokens = append(tokens, ev)
+			case "llm_message":
+				var ev llm.LLMMessageEvent
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					t.Fatalf("decode message: %v", err)
+				}
+				if ev.Message.Role == "assistant" {
+					messages = append(messages, ev)
+				}
+			}
+		default:
+			return tokens, messages
+		}
+	}
+}
+
+func TestLLMInspector_SSE_SplitLinePreserved(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "")
+	const connID = "conn-split"
+	requestID := connID + "-1"
+
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+
+	sub := eventBus.SubscribeWithName("test-split")
+	defer eventBus.Unsubscribe(sub)
+
+	// Chunk 1 has one complete event plus a second event split mid-JSON (no trailing \n).
+	chunk1 := sseResponseHeaders +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_del"
+	chunk2 := "ta\",\"text\":\" world\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"
+
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(chunk1), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("chunk1 inspect failed: %v", err)
+	}
+	tokens1, _ := decodeLLMEvents(t, sub)
+	if len(tokens1) != 1 || tokens1[0].Delta != "Hello" {
+		t.Fatalf("after chunk1 got tokens %+v, want single 'Hello'", tokens1)
+	}
+
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(chunk2), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("chunk2 inspect failed: %v", err)
+	}
+	tokens2, msgs2 := decodeLLMEvents(t, sub)
+	if len(tokens2) != 1 || tokens2[0].Delta != " world" || !tokens2[0].IsComplete {
+		t.Fatalf("after chunk2 got tokens %+v, want ' world' with IsComplete=true", tokens2)
+	}
+	if len(msgs2) != 1 || len(msgs2[0].Message.Content) != 1 || msgs2[0].Message.Content[0] != "Hello world" {
+		t.Fatalf("got assistant messages %+v, want 'Hello world'", msgs2)
+	}
+	assertLLMStateCleared(t, inspector, requestID)
+}
+
+func TestLLMInspector_SSE_Brotli_IncrementalStreaming(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "")
+	const connID = "conn-br"
+	requestID := connID + "-1"
+
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+
+	sub := eventBus.SubscribeWithName("test-br")
+	defer eventBus.Unsubscribe(sub)
+
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriter(&brBuf)
+
+	writeFlushedChunk := func(s string, finish bool) []byte {
+		prev := brBuf.Len()
+		bw.Write([]byte(s))
+		if finish {
+			bw.Close()
+		} else {
+			bw.Flush()
+		}
+		payload := brBuf.Bytes()[prev:]
+		if finish {
+			return []byte(fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(payload), payload))
+		}
+		return []byte(fmt.Sprintf("%x\r\n%s\r\n", len(payload), payload))
+	}
+
+	headers := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n"
+	c1 := append([]byte(headers), writeFlushedChunk("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"One \"}}\n\n", false)...)
+	c2 := writeFlushedChunk("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Two\"}}\n\n", false)
+	c3 := writeFlushedChunk("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n", true)
+
+	if _, err := inspector.Inspect(DirectionServerToClient, c1, "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("c1 failed: %v", err)
+	}
+	t1, _ := decodeLLMEvents(t, sub)
+	if len(t1) != 1 || t1[0].Delta != "One " {
+		t.Fatalf("chunk1 tokens = %+v, want incremental 'One '", t1)
+	}
+
+	if _, err := inspector.Inspect(DirectionServerToClient, c2, "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("c2 failed: %v", err)
+	}
+	t2, _ := decodeLLMEvents(t, sub)
+	if len(t2) != 1 || t2[0].Delta != "Two" {
+		t.Fatalf("chunk2 tokens = %+v, want incremental 'Two'", t2)
+	}
+
+	if _, err := inspector.Inspect(DirectionServerToClient, c3, "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("c3 failed: %v", err)
+	}
+	t3, m3 := decodeLLMEvents(t, sub)
+	if len(t3) != 1 || !t3[0].IsComplete {
+		t.Fatalf("chunk3 tokens = %+v, want IsComplete=true", t3)
+	}
+	if len(m3) != 1 || len(m3[0].Message.Content) != 1 || m3[0].Message.Content[0] != "One Two" {
+		t.Fatalf("final message = %+v, want 'One Two'", m3)
+	}
+	assertLLMStateCleared(t, inspector, requestID)
+}
+
+func TestLLMInspector_SSE_Gzip_PartialHeaderDoesNotAdvanceProcessedBytes(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "")
+	const connID = "conn-gzip-partial"
+	requestID := connID + "-1"
+
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+
+	sub := eventBus.SubscribeWithName("test-gzip-partial")
+	defer eventBus.Unsubscribe(sub)
+
+	plain := "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Streamed\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	zw.Write([]byte(plain))
+	zw.Close()
+	gz := gzBuf.Bytes()
+
+	// Chunk 1 sends headers + only 4 bytes of the 10-byte gzip header.
+	headers := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n", len(gz))
+	c1 := append([]byte(headers), gz[:4]...)
+	if _, err := inspector.Inspect(DirectionServerToClient, c1, "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("c1 failed: %v", err)
+	}
+	if _, ok := inspector.processedBytes.Load(requestID); ok {
+		t.Fatal("processedBytes must not advance while gzip stream has not decoded plaintext")
+	}
+
+	if _, err := inspector.Inspect(DirectionServerToClient, gz[4:], "api.anthropic.com", connID, requestID); err != nil {
+		t.Fatalf("c2 failed: %v", err)
+	}
+	_, msgs := decodeLLMEvents(t, sub)
+	if len(msgs) != 1 || len(msgs[0].Message.Content) != 1 || msgs[0].Message.Content[0] != "Streamed" {
+		t.Fatalf("final message = %+v, want 'Streamed'", msgs)
+	}
 	assertLLMStateCleared(t, inspector, requestID)
 }

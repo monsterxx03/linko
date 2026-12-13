@@ -1,10 +1,12 @@
 package mitm
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -225,7 +227,7 @@ func (l *LLMInspector) inspectResponse(inputData []byte, hostname string, reques
 // processSSEStream processes streaming responses
 func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, requestID string) ([]byte, error) {
 	bodyBytes := httpMsg.DecodedBody()
-	if len(bodyBytes) == 0 {
+	if len(bodyBytes) == 0 || !httpMsg.HasDecodedBody() {
 		return bodyBytes, nil
 	}
 
@@ -240,6 +242,14 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 		return bodyBytes, nil
 	}
 
+	// Only parse up to the last newline so an SSE line split across chunks is
+	// held back until its trailing newline arrives rather than skipped and lost.
+	lastNL := bytes.LastIndexByte(bodyBytes[startPos:], '\n')
+	if lastNL < 0 {
+		return bodyBytes, nil
+	}
+	endPos := startPos + lastNL + 1
+
 	// 从缓存中获取路径信息
 	path := ""
 	if val, exists := l.requestPaths.Load(requestID); exists {
@@ -247,19 +257,14 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	}
 
 	// Try to find a provider using the hostname from the connection and cached path
-	provider := llm.FindProvider(hostname, path, bodyBytes, l.logger)
+	provider := llm.FindProvider(hostname, path, bodyBytes[:endPos], l.logger)
 	if provider == nil {
 		return bodyBytes, nil
 	}
 
 	// Parse SSE stream tokens incrementally
-	deltas := provider.ParseSSEStreamFrom(bodyBytes, startPos)
-
-	// Only update processed position if we got new deltas
-	// This allows retrying when previous data was truncated
-	if len(deltas) > 0 {
-		l.processedBytes.Store(requestID, len(bodyBytes))
-	}
+	deltas := provider.ParseSSEStreamFrom(bodyBytes[:endPos], startPos)
+	l.processedBytes.Store(requestID, endPos)
 
 	// 从缓存中获取 conversationID（与请求时一致）
 	conversationID := ""
@@ -268,9 +273,9 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	}
 
 	// 获取或初始化累积内容（支持多 chunk 响应）
-	accumulatedContent := ""
+	var contentBuf strings.Builder
 	if val, exists := l.accumulatedContent.Load(requestID); exists {
-		accumulatedContent = val.(string)
+		contentBuf.WriteString(val.(string))
 	}
 
 	// Accumulate tool calls for streaming completion. State lives in the
@@ -280,7 +285,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 
 	for _, delta := range deltas {
 		// Accumulate content
-		accumulatedContent += delta.Text
+		contentBuf.WriteString(delta.Text)
 
 		// Accumulate tool calls across reads
 		toolID := toolState.record(delta)
@@ -311,7 +316,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 				ConversationID: conversationID,
 				Message: llm.LLMMessage{
 					Role:      "assistant",
-					Content:   []string{accumulatedContent},
+					Content:   []string{contentBuf.String()},
 					ToolCalls: toolCallsSlice,
 				},
 				TokenCount:  event.TokenCount,
@@ -332,7 +337,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 			l.httpProc.ClearPending(requestID)
 		} else {
 			// 保存累积内容以便后续 chunk 使用
-			l.accumulatedContent.Store(requestID, accumulatedContent)
+			l.accumulatedContent.Store(requestID, contentBuf.String())
 		}
 	}
 

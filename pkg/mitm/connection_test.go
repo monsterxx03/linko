@@ -220,3 +220,96 @@ func TestRelayTrafficNotifiesInspectorsOnClose(t *testing.T) {
 		t.Fatal("OnConnectionClosed was not called")
 	}
 }
+
+// TestRelayTrafficStripsBrotliFromAcceptEncoding verifies end-to-end that
+// relayTraffic strips br from Accept-Encoding on inspected connections before
+// forwarding to the upstream server while keeping the request body intact.
+func TestRelayTrafficStripsBrotliFromAcceptEncoding(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	bus := NewEventBus(logger, 20)
+	chain := NewInspectorChain()
+	chain.Add(NewLLMInspector(logger, bus, ""))
+	h := NewConnectionHandler(nil, logger, nil, chain, nil)
+
+	clientProxy, clientPeer := net.Pipe()
+	serverProxy, serverPeer := net.Pipe()
+
+	relayDone := make(chan struct{})
+	go func() {
+		_ = h.relayTraffic(clientProxy, serverProxy, "api.anthropic.com")
+		close(relayDone)
+	}()
+
+	reqBody := `{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":"hi"}]}`
+	req := "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Type: application/json\r\nContent-Length: " +
+		string([]byte{byte('0' + len(reqBody)/10), byte('0' + len(reqBody)%10)}) +
+		"\r\n\r\n" + reqBody
+
+	receivedCh := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, serverPeer)
+		receivedCh <- buf.String()
+	}()
+
+	if _, err := clientPeer.Write([]byte(req)); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	_ = clientPeer.Close()
+
+	select {
+	case got := <-receivedCh:
+		if strings.Contains(got, "br") || strings.Contains(got, "zstd") {
+			t.Fatalf("upstream received br/zstd in Accept-Encoding:\n%s", got)
+		}
+		if !strings.Contains(got, "Accept-Encoding: gzip, deflate\r\n") {
+			t.Fatalf("expected Accept-Encoding: gzip, deflate, got:\n%s", got)
+		}
+		if !strings.HasSuffix(got, reqBody) {
+			t.Fatalf("request body corrupted:\n%s", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serverPeer read")
+	}
+
+	_ = serverPeer.Close()
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relayTraffic did not return")
+	}
+}
+
+// TestHandleConnection_ClientHandshakeTimeout verifies that a client opening
+// a TCP connection and stalling before sending TLS ClientHello fails cleanly
+// within the handshake deadline rather than leaking the goroutine forever.
+func TestHandleConnection_ClientHandshakeTimeout(t *testing.T) {
+	origHandshake := defaultTLSHandshakeTimeout
+	defaultTLSHandshakeTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { defaultTLSHandshakeTimeout = origHandshake })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	caCert, caKey := generateTestCA(t)
+	scm, err := NewSiteCertManager(caCert, caKey, t.TempDir(), time.Hour)
+	if err != nil {
+		t.Fatalf("NewSiteCertManager failed: %v", err)
+	}
+
+	h := NewConnectionHandler(scm, logger, nil, NewInspectorChain(), nil)
+	clientProxy, clientPeer := net.Pipe()
+	defer clientPeer.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- h.HandleConnection(clientProxy, net.ParseIP("127.0.0.1"), 443)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected handshake timeout error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleConnection hung without timing out")
+	}
+}

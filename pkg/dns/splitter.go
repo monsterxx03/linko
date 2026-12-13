@@ -60,7 +60,7 @@ func (s *DNSSplitter) SplitQuery(ctx context.Context, question *dns.Msg) (*dns.M
 
 	// Query foreign DNS
 	foreignResp, foreignErr := s.queryDNS(ctx, question, s.foreign, s.useTCPForForeign)
-	if foreignErr != nil {
+	if foreignErr != nil || foreignResp == nil {
 		// If foreign query failed, return domestic response if available
 		if domesticResp != nil {
 			slog.Warn("foreign DNS failed, using domestic DNS result", "qname", qname, "error", foreignErr)
@@ -92,14 +92,16 @@ func (s *DNSSplitter) queryDNS(ctx context.Context, msg *dns.Msg, servers []stri
 		addr := net.JoinHostPort(host, strconv.Itoa(port))
 
 		if useTCP && s.upstream != nil && s.upstream.IsEnabled() {
-			conn, err := s.upstream.Connect(host, port)
+			var conn net.Conn
+			conn, err = s.upstream.Connect(host, port)
 			if err != nil {
 				lastErr = err
 				continue
 			}
-			client := &dns.Client{Net: "tcp"}
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			client := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
 			resp, _, err = client.ExchangeWithConn(msg, &dns.Conn{Conn: conn})
-			conn.Close()
+			_ = conn.Close()
 		} else if useTCP {
 			client := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
 			resp, _, err = client.Exchange(msg, addr)

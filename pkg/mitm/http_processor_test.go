@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/andybalholm/brotli"
 )
 
 func TestHTTPProcessor_ProcessRequest_Basic(t *testing.T) {
@@ -892,5 +894,66 @@ func TestHTTPProcessor_SSEBodyDecompressionDeferred(t *testing.T) {
 	// Second call must reuse the decoded body, not decompress again.
 	if got := string(msg.DecodedBody()); got != plain {
 		t.Errorf("second DecodedBody differs: %d bytes", len(got))
+	}
+}
+
+func TestHTTPProcessor_SSE_Chunked_Brotli_Incremental(t *testing.T) {
+	logger := slog.Default()
+	processor := NewHTTPProcessor(logger, DefaultMaxBodySize)
+
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriter(&brBuf)
+
+	ev1 := "data: {\"text\":\"hello\"}\n\n"
+	bw.Write([]byte(ev1))
+	bw.Flush()
+	chunk1Body := bytes.Clone(brBuf.Bytes())
+	prevLen := brBuf.Len()
+
+	ev2 := "data: {\"text\":\" world\"}\n\n"
+	bw.Write([]byte(ev2))
+	bw.Close()
+	chunk2Body := bytes.Clone(brBuf.Bytes()[prevLen:])
+
+	http1 := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(chunk1Body), chunk1Body)
+	_, msg1, _, err := processor.ProcessResponse([]byte(http1), "req-sse-br")
+	if err != nil || msg1 == nil {
+		t.Fatalf("chunk1 ProcessResponse failed: msg=%v err=%v", msg1, err)
+	}
+	if msg1.Body != nil {
+		t.Fatal("expected SSE brotli body to remain deferred before DecodedBody")
+	}
+	if got := string(msg1.DecodedBody()); got != ev1 {
+		t.Fatalf("chunk1 DecodedBody = %q, want %q", got, ev1)
+	}
+	if !msg1.HasDecodedBody() {
+		t.Fatal("expected HasDecodedBody() true after chunk1 decoded")
+	}
+
+	http2 := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", len(chunk2Body), chunk2Body)
+	_, msg2, _, err := processor.ProcessResponse([]byte(http2), "req-sse-br")
+	if err != nil || msg2 == nil {
+		t.Fatalf("chunk2 ProcessResponse failed: msg=%v err=%v", msg2, err)
+	}
+	if got := string(msg2.DecodedBody()); got != ev1+ev2 {
+		t.Fatalf("chunk2 DecodedBody = %q, want %q", got, ev1+ev2)
+	}
+}
+
+func TestHTTPProcessor_DecompressGzip_PartialEmptyReturnsFallback(t *testing.T) {
+	logger := slog.Default()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write([]byte("hello world"))
+	zw.Close()
+
+	// Take 11 bytes: full 10-byte gzip header + 1 byte of deflate stream (0 plaintext decoded).
+	partial := buf.Bytes()[:11]
+	out, ok := decompressBodyWithStatus(partial, "gzip", "text/event-stream", logger)
+	if ok {
+		t.Fatal("expected ok=false when partial gzip yields 0 plaintext bytes")
+	}
+	if !bytes.Equal(out, partial) {
+		t.Fatalf("expected fallback to raw bytes, got %x", out)
 	}
 }

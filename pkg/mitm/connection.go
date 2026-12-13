@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+var (
+	defaultMITMDialTimeout     = 15 * time.Second
+	defaultTLSHandshakeTimeout = 15 * time.Second
+)
+
 // bufferPool is a sync.Pool for managing buffers used in io.CopyBuffer
 var bufferPool = &sync.Pool{
 	New: func() any {
@@ -63,6 +68,10 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 		peekReader = NewPeekReader(clientConn)
 	}
 
+	// Enforce a deadline across client SNI peek and TLS handshake so a stalled
+	// peer cannot pin this goroutine indefinitely.
+	_ = clientConn.SetDeadline(time.Now().Add(defaultTLSHandshakeTimeout))
+
 	// First, peek at the ClientHello to extract SNI
 	hostname, err := h.peekSNI(peekReader, targetIP)
 	if err != nil {
@@ -85,13 +94,13 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 	// Connect to target server
 	var serverConn net.Conn
 	targetHost := targetIP.String()
-	if h.upstream.IsEnabled() {
+	if h.upstream != nil && h.upstream.IsEnabled() {
 		serverConn, err = h.upstream.Connect(targetHost, targetPort)
 		if err != nil {
 			return fmt.Errorf("failed to connect to upstream: %w", err)
 		}
 	} else {
-		serverConn, err = net.Dial("tcp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort)))
+		serverConn, err = net.DialTimeout("tcp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort)), defaultMITMDialTimeout)
 		if err != nil {
 			return fmt.Errorf("failed to connect to target: %w", err)
 		}
@@ -116,13 +125,16 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 		return fmt.Errorf("client TLS handshake failed: %w", err)
 	}
 	defer clientTLS.Close()
+	_ = clientConn.SetDeadline(time.Time{})
 
 	// Connect to server with TLS
+	_ = serverConn.SetDeadline(time.Now().Add(defaultTLSHandshakeTimeout))
 	serverTLS := tls.Client(serverConn, serverTLSConfig)
 	if err := serverTLS.Handshake(); err != nil {
 		return fmt.Errorf("server TLS handshake failed: %w", err)
 	}
 	defer serverTLS.Close()
+	_ = serverConn.SetDeadline(time.Time{})
 
 	// Handle the connection
 	return h.relayTraffic(clientTLS, serverTLS, hostname)
@@ -220,8 +232,9 @@ func (h *ConnectionHandler) relayTraffic(client, server net.Conn, hostname strin
 
 	if h.inspector.ShouldInspect(hostname) {
 		// Only inspect on read operations to avoid duplicate inspection
-		// Client -> Server: inspect when reading from client
-		clientReader = NewInspectReader(client, h.inspector, hostname, DirectionClientToServer, h.logger, idGenerator)
+		// Client -> Server: strip br/zstd from Accept-Encoding so upstream
+		// returns streamable encodings, then inspect when reading from client.
+		clientReader = NewInspectReader(NewRequestEncodingFilter(client), h.inspector, hostname, DirectionClientToServer, h.logger, idGenerator)
 		// Server -> Client: inspect when reading from server
 		serverReader = NewInspectReader(server, h.inspector, hostname, DirectionServerToClient, h.logger, idGenerator)
 		// Use original connections for write operations
