@@ -3,7 +3,6 @@ package traffic
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,11 +47,6 @@ func (c *SSEClient) Events() <-chan *TrafficEvent {
 // Errors returns the errors channel
 func (c *SSEClient) Errors() <-chan error {
 	return c.errors
-}
-
-// Status returns the current connection status
-func (c *SSEClient) Status() ConnectionStatus {
-	return c.status
 }
 
 // Connect establishes the SSE connection
@@ -167,25 +161,4 @@ func (c *SSEClient) Disconnect() {
 		close(c.done)
 	}
 	c.status = StatusDisconnected
-}
-
-// JSONPretty prints JSON in a readable format
-func JSONPretty(data string) string {
-	var v any
-	if err := json.Unmarshal([]byte(data), &v); err != nil {
-		return data
-	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return data
-	}
-	return string(b)
-}
-
-// FormatLatency formats latency in milliseconds to a human readable string
-func FormatLatency(ms int64) string {
-	if ms < 1000 {
-		return fmt.Sprintf("%dms", ms)
-	}
-	return fmt.Sprintf("%.1fs", float64(ms)/1000)
 }

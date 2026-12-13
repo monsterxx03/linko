@@ -109,24 +109,6 @@ func TestDNSCache_Clear(t *testing.T) {
 	}
 }
 
-func TestDNSCache_Remove(t *testing.T) {
-	cache := NewDNSCache(5*time.Minute, 100)
-
-	msg := new(dns.Msg)
-	msg.SetQuestion("remove.com.", dns.TypeA)
-
-	resp := new(dns.Msg)
-	rr, _ := dns.NewRR("remove.com. 300 IN A 11.11.11.11")
-	resp.Answer = append(resp.Answer, rr)
-
-	cache.Set(msg, resp)
-	cache.Remove(msg)
-
-	if cache.Get(msg) != nil {
-		t.Error("Expected nil after remove")
-	}
-}
-
 func TestDNSCache_GetStats(t *testing.T) {
 	cache := NewDNSCache(5*time.Minute, 100)
 

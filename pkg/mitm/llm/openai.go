@@ -141,8 +141,7 @@ type OpenAIDelta struct {
 
 // openaiProvider implements Provider for OpenAI Chat API
 type openaiProvider struct {
-	logger        *slog.Logger
-	customMatches *ProviderMatcher
+	logger *slog.Logger
 }
 
 func (o openaiProvider) Match(hostname, path string, body []byte) bool {
@@ -150,15 +149,6 @@ func (o openaiProvider) Match(hostname, path string, body []byte) bool {
 		strings.Contains(hostname, "openai.azure.com") ||
 		strings.Contains(path, "/chat/completions") {
 		return true
-	}
-
-	// Check custom matches
-	if o.customMatches != nil {
-		for _, match := range o.customMatches.CustomOpenAIMatches {
-			if matchCustomPattern(hostname, path, match) {
-				return true
-			}
-		}
 	}
 
 	return false

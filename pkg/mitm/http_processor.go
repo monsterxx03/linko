@@ -14,7 +14,6 @@ type pendingHTTPRequest struct {
 	data          []byte
 	headers       []byte
 	contentLength int64
-	isComplete    bool
 	isWebSocket   bool
 }
 
@@ -22,7 +21,6 @@ type pendingHTTPResponse struct {
 	data          []byte
 	headers       []byte
 	contentLength int64
-	isComplete    bool
 	isSSE         bool
 }
 

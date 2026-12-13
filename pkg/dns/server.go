@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"strconv"
 	"sync"
 	"time"
 
@@ -196,43 +195,6 @@ func (s *DNSServer) resolveWithSystemDNS(_ context.Context, r *dns.Msg) (*dns.Ms
 	}
 
 	return resp, nil
-}
-
-// GetAddr returns the server address
-func (s *DNSServer) GetAddr() string {
-	return s.addr
-}
-
-// IsRunning checks if the server is running
-func (s *DNSServer) IsRunning() bool {
-	return s.ctx.Err() == nil
-}
-
-// HealthCheck performs a health check on the DNS server
-func (s *DNSServer) HealthCheck() error {
-	if !s.IsRunning() {
-		return fmt.Errorf("DNS server is not running")
-	}
-
-	// Try to query localhost
-	c := new(dns.Client)
-	c.Timeout = 5 * time.Second
-
-	req := new(dns.Msg)
-	req.SetQuestion("google.com.", dns.TypeA)
-
-	// s.addr may or may not already carry a port.
-	host, port := serverHostPort(s.addr)
-	resp, _, err := c.Exchange(req, net.JoinHostPort(host, strconv.Itoa(port)))
-	if err != nil {
-		return fmt.Errorf("DNS health check failed: %v", err)
-	}
-
-	if resp == nil || resp.Rcode != dns.RcodeSuccess {
-		return fmt.Errorf("DNS health check failed: invalid response")
-	}
-
-	return nil
 }
 
 // ServeDNS is the standard dns.HandleFunc interface

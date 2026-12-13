@@ -9,9 +9,7 @@ import (
 
 // geminiProvider implements Provider for Google Gemini API
 type geminiProvider struct {
-	logger        *slog.Logger
-	customMatches *ProviderMatcher
-	hostname      string // track current hostname for response parsing
+	logger *slog.Logger
 }
 
 func (g geminiProvider) Match(hostname, path string, body []byte) bool {
@@ -24,15 +22,6 @@ func (g geminiProvider) Match(hostname, path string, body []byte) bool {
 	if strings.Contains(hostname, "cloudcode-pa.googleapis.com") {
 		if strings.Contains(path, "generateContent") || strings.Contains(path, "streamGenerateContent") {
 			return true
-		}
-	}
-
-	// Check custom matches
-	if g.customMatches != nil {
-		for _, match := range g.customMatches.CustomGeminiMatches {
-			if matchCustomPattern(hostname, path, match) {
-				return true
-			}
 		}
 	}
 

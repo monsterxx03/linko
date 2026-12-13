@@ -105,26 +105,12 @@ type AnthropicStreamEvent struct {
 
 // anthropicProvider implements Provider for Anthropic Claude API
 type anthropicProvider struct {
-	logger        *slog.Logger
-	customMatches *ProviderMatcher
+	logger *slog.Logger
 }
 
 func (a anthropicProvider) Match(hostname, path string, body []byte) bool {
 	// Match any path containing /v1/messages (including subpaths like /v1/messages/count_tokens)
-	if strings.Contains(path, "/v1/messages") {
-		return true
-	}
-
-	// Check custom matches
-	if a.customMatches != nil {
-		for _, match := range a.customMatches.CustomAnthropicMatches {
-			if matchCustomPattern(hostname, path, match) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return strings.Contains(path, "/v1/messages")
 }
 
 // extractConversationID extracts conversation ID from request

@@ -28,7 +28,6 @@ type ConnectionHandler struct {
 	upstream        UpstreamClient
 	peekReader      *PeekReader // Optional pre-wrapped connection for whitelist check
 	inspector       *InspectorChain
-	ctx             any
 }
 
 // UpstreamClient interface for connecting through upstream proxy

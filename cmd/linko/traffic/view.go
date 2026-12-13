@@ -69,19 +69,6 @@ var (
 	hostnameStyle = lipgloss.NewStyle().
 			Foreground(colorBlue)
 
-	// Direction indicator
-	dirOutStyle = lipgloss.NewStyle().
-			Foreground(colorGreen).
-			Bold(true)
-
-	dirInStyle = lipgloss.NewStyle().
-			Foreground(colorCyan).
-			Bold(true)
-
-	// Latency style
-	latencyStyle = lipgloss.NewStyle().
-			Foreground(colorGray)
-
 	// Selected item style - use background to highlight
 	selectedBgStyle = lipgloss.NewStyle().
 			Background(colorCyan).
@@ -92,31 +79,12 @@ var (
 				Foreground(colorCyan).
 				Bold(true)
 
-	headerKeyStyle = lipgloss.NewStyle().
-			Foreground(colorYellow)
-
-	headerValueStyle = lipgloss.NewStyle().
-				Foreground(colorWhite)
-
 	bodyStyle = lipgloss.NewStyle().
 			Foreground(colorWhite)
 
 	// Help text
 	helpStyle = lipgloss.NewStyle().
 			Foreground(colorGray)
-
-	filterActiveStyle = lipgloss.NewStyle().
-				Foreground(colorGreen).
-				Bold(true)
-
-	filterInactiveStyle = lipgloss.NewStyle().
-				Foreground(colorGray)
-
-	// Box styles
-	boxBorderStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorCyan).
-			Foreground(colorWhite)
 
 	// Scroll indicator style
 	scrollIndicatorStyle = lipgloss.NewStyle().
@@ -599,13 +567,6 @@ func padRight(s string, length int) string {
 		return s[:length]
 	}
 	return s + strings.Repeat(" ", length-len(s))
-}
-
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-3] + "..."
 }
 
 // sortedKeys returns sorted keys from a map[string]string

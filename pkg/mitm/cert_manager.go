@@ -160,11 +160,6 @@ func (cm *CertManager) GetCACertPath() string {
 	return cm.caCertPath
 }
 
-// GetCAKeyPath returns the CA private key path
-func (cm *CertManager) GetCAKeyPath() string {
-	return cm.caKeyPath
-}
-
 // CreateCAOnly generates a new self-signed CA certificate without loading existing one.
 // Returns error if files already exist.
 func CreateCAOnly(caCertPath, caKeyPath string, caValidity time.Duration) error {

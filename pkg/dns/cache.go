@@ -3,7 +3,6 @@ package dns
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"sort"
 	"sync"
 	"time"
 
@@ -145,38 +144,6 @@ func (c *DNSCache) Clear() {
 	c.cache = make(map[string]*CacheEntry)
 }
 
-// Remove removes a specific entry from cache
-func (c *DNSCache) Remove(question *dns.Msg) {
-	c.Mutex.Lock()
-	defer c.Mutex.Unlock()
-
-	if len(question.Question) == 0 {
-		return
-	}
-
-	key := c.generateKey(question)
-	delete(c.cache, key)
-}
-
-// CleanExpired removes all expired entries from cache
-func (c *DNSCache) CleanExpired() {
-	c.Mutex.Lock()
-	defer c.Mutex.Unlock()
-
-	now := time.Now()
-	keysToDelete := make([]string, 0)
-
-	for key, entry := range c.cache {
-		if now.After(entry.ExpiresAt) {
-			keysToDelete = append(keysToDelete, key)
-		}
-	}
-
-	for _, key := range keysToDelete {
-		delete(c.cache, key)
-	}
-}
-
 // GetStats returns cache statistics
 func (c *DNSCache) GetStats() map[string]any {
 	c.Mutex.RLock()
@@ -197,41 +164,4 @@ func (c *DNSCache) GetStats() map[string]any {
 	}
 
 	return stats
-}
-
-// PreloadCache preloads cache with common domains
-func (c *DNSCache) PreloadCache(commonDomains []string) {
-	// This is a placeholder for preload functionality
-	// In a real implementation, you might want to query these domains
-	// and cache their responses
-}
-
-// IsHealthy checks if cache is healthy
-func (c *DNSCache) IsHealthy() bool {
-	c.Mutex.RLock()
-	defer c.Mutex.RUnlock()
-	return len(c.cache) > 0 || c.hits > 0 || c.misses == 0
-}
-
-// GetAllKeys returns all cache keys
-func (c *DNSCache) GetAllKeys() []string {
-	c.Mutex.RLock()
-	defer c.Mutex.RUnlock()
-
-	keys := make([]string, 0, len(c.cache))
-	for key := range c.cache {
-		keys = append(keys, key)
-	}
-
-	sort.Strings(keys)
-	return keys
-}
-
-// GetEntry returns a specific cache entry
-func (c *DNSCache) GetEntry(key string) (*CacheEntry, bool) {
-	c.Mutex.RLock()
-	defer c.Mutex.RUnlock()
-
-	entry, exists := c.cache[key]
-	return entry, exists
 }

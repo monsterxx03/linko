@@ -6,8 +6,6 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -160,77 +158,4 @@ func (s *DNSSplitter) areIPsDomestic(resp *dns.Msg) bool {
 	}
 
 	return false
-}
-
-// SplitAndMerge splits queries and merges responses for multiple domains
-func (s *DNSSplitter) SplitAndMerge(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
-	resp, err := s.SplitQuery(ctx, msg)
-	if err != nil {
-		return nil, err
-	}
-
-	return resp, nil
-}
-
-// BatchSplitQuery handles multiple DNS queries in batch
-func (s *DNSSplitter) BatchSplitQuery(ctx context.Context, questions []*dns.Msg) ([]*dns.Msg, error) {
-	var responses []*dns.Msg
-	var errors []error
-
-	sem := make(chan struct{}, 10) // Limit concurrent queries
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	for _, msg := range questions {
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			resp, err := s.SplitQuery(ctx, msg)
-			mu.Lock()
-			if err != nil {
-				errors = append(errors, err)
-			} else {
-				responses = append(responses, resp)
-			}
-			mu.Unlock()
-		})
-	}
-
-	wg.Wait()
-
-	if len(errors) == len(questions) {
-		return nil, fmt.Errorf("all queries failed: %v", errors)
-	}
-
-	return responses, nil
-}
-
-// GetPreferredDNS returns the preferred DNS servers based on the domain
-func (s *DNSSplitter) GetPreferredDNS(domain string) []string {
-	// This can be extended to check if a domain is in a whitelist/blacklist
-	// For now, return foreign servers as default
-	return s.foreign
-}
-
-// IsDomainForeign checks if a domain typically resolves to foreign IPs
-func (s *DNSSplitter) IsDomainForeign(domain string) bool {
-	domain = strings.ToLower(domain)
-
-	// Simple heuristic: if domain contains certain TLDs or patterns, consider foreign
-	foreignTLDs := []string{".com", ".org", ".net", ".edu", ".gov", ".mil"}
-	for _, tld := range foreignTLDs {
-		if strings.HasSuffix(domain, tld) {
-			return true
-		}
-	}
-
-	// Add more heuristics as needed
-	return false
-}
-
-// Close closes the DNS splitter
-func (s *DNSSplitter) Close() error {
-	// No resources to close currently
-	return nil
 }

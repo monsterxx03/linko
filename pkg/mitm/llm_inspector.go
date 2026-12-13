@@ -22,7 +22,6 @@ type LLMInspector struct {
 	processedBytes     sync.Map // requestID -> int (last processed byte position)
 	accumulatedContent sync.Map // requestID -> string (accumulated content for streaming)
 	toolCalls          sync.Map // requestID -> *streamToolCalls (accumulated tool calls)
-	providerMatcher    *llm.ProviderMatcher
 }
 
 // streamToolCalls accumulates tool calls of one streaming response across
@@ -110,13 +109,12 @@ func (s *streamToolCalls) snapshot() []llm.ToolCall {
 }
 
 // NewLLMInspector creates a new LLMInspector
-func NewLLMInspector(logger *slog.Logger, eventBus *EventBus, hostname string, providerMatcher *llm.ProviderMatcher) *LLMInspector {
+func NewLLMInspector(logger *slog.Logger, eventBus *EventBus, hostname string) *LLMInspector {
 	return &LLMInspector{
-		BaseInspector:   NewBaseInspector("llm_inspector", hostname),
-		logger:          logger,
-		eventBus:        eventBus,
-		httpProc:        NewHTTPProcessor(logger, 0),
-		providerMatcher: providerMatcher,
+		BaseInspector: NewBaseInspector("llm_inspector", hostname),
+		logger:        logger,
+		eventBus:      eventBus,
+		httpProc:      NewHTTPProcessor(logger, 0),
 	}
 }
 
@@ -162,7 +160,7 @@ func (l *LLMInspector) processCompleteRequest(httpMsg *HTTPMessage, requestID st
 	}
 
 	// Try to find a provider for this request
-	provider := llm.FindProviderWithMatcher(httpMsg.Hostname, httpMsg.Path, bodyBytes, l.logger, l.providerMatcher)
+	provider := llm.FindProvider(httpMsg.Hostname, httpMsg.Path, bodyBytes, l.logger)
 	if provider == nil {
 		return
 	}
@@ -249,7 +247,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 	}
 
 	// Try to find a provider using the hostname from the connection and cached path
-	provider := llm.FindProviderWithMatcher(hostname, path, bodyBytes, l.logger, l.providerMatcher)
+	provider := llm.FindProvider(hostname, path, bodyBytes, l.logger)
 	if provider == nil {
 		return bodyBytes, nil
 	}
@@ -386,7 +384,7 @@ func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 	l.accumulatedContent.Delete(requestID)
 
 	// Try to find a provider using the hostname from the connection and cached path
-	provider := llm.FindProviderWithMatcher(hostname, path, bodyBytes, l.logger, l.providerMatcher)
+	provider := llm.FindProvider(hostname, path, bodyBytes, l.logger)
 	if provider == nil {
 		return
 	}

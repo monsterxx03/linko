@@ -29,20 +29,10 @@ type TransparentProxy struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
-	stats       *ProxyStats
 	upstream    *UpstreamClient
 	mitmHandler *MITMHandler        // MITM handler for HTTPS traffic
 	mitmEnabled bool                // Whether MITM is enabled
 	onPanic     func(recovered any) // Callback when a goroutine panics
-}
-
-// ProxyStats tracks proxy statistics
-type ProxyStats struct {
-	totalConnections  uint64
-	activeConnections uint64
-	bytesTransferred  uint64
-	startTime         time.Time
-	mu                sync.RWMutex
 }
 
 // NewTransparentProxy creates a new transparent proxy
@@ -52,10 +42,7 @@ func NewTransparentProxy(listenAddr string, upstream *UpstreamClient) *Transpare
 		listenAddr: listenAddr,
 		ctx:        ctx,
 		cancel:     cancel,
-		stats: &ProxyStats{
-			startTime: time.Now(),
-		},
-		upstream: upstream,
+		upstream:   upstream,
 	}
 }
 
@@ -128,18 +115,6 @@ func (p *TransparentProxy) handleConnection(clientConn net.Conn) {
 		}
 	}()
 
-	// Update stats
-	p.stats.mu.Lock()
-	p.stats.totalConnections++
-	p.stats.activeConnections++
-	p.stats.mu.Unlock()
-
-	defer func() {
-		p.stats.mu.Lock()
-		p.stats.activeConnections--
-		p.stats.mu.Unlock()
-	}()
-
 	// Get original destination from connection
 	originalDst, err := p.getOriginalDestination(clientConn)
 	if err != nil {
@@ -186,14 +161,7 @@ func (p *TransparentProxy) handleConnection(clientConn net.Conn) {
 	defer targetConn.Close()
 
 	// Relay data
-	bytes, err := p.relayBidirectional(clientConn, targetConn)
-
-	// Update stats
-	if err == nil {
-		p.stats.mu.Lock()
-		p.stats.bytesTransferred += uint64(bytes)
-		p.stats.mu.Unlock()
-	}
+	p.relayBidirectional(clientConn, targetConn)
 }
 
 // relayBidirectional relays data between client and target.
@@ -249,59 +217,10 @@ func isLocalHost(ip string) bool {
 	return ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
 }
 
-// GetStats returns proxy statistics
-func (p *TransparentProxy) GetStats() map[string]any {
-	p.stats.mu.RLock()
-	defer p.stats.mu.RUnlock()
-
-	uptime := time.Since(p.stats.startTime).Seconds()
-
-	stats := make(map[string]any)
-	stats["listen_addr"] = p.listenAddr
-	stats["upstream_enabled"] = p.upstream.IsEnabled()
-	if p.upstream.IsEnabled() {
-		stats["upstream_type"] = p.upstream.GetConfig().Type
-		stats["upstream_addr"] = p.upstream.GetConfig().Addr
-	}
-	stats["total_connections"] = p.stats.totalConnections
-	stats["active_connections"] = p.stats.activeConnections
-	stats["bytes_transferred"] = p.stats.bytesTransferred
-	stats["bytes_transferred_mb"] = float64(p.stats.bytesTransferred) / (1024 * 1024)
-	stats["uptime_seconds"] = uptime
-	stats["uptime_hours"] = uptime / 3600
-
-	return stats
-}
-
-// IsRunning checks if the proxy is running
-func (p *TransparentProxy) IsRunning() bool {
-	return p.ctx.Err() == nil
-}
-
-// GetListenAddr returns the listen address
-func (p *TransparentProxy) GetListenAddr() string {
-	return p.listenAddr
-}
-
-// GetTargetAddr returns the listen address (no fixed target in transparent mode)
-func (p *TransparentProxy) GetTargetAddr() string {
-	return "dynamic (from original destination)"
-}
-
 // SetMITMHandler sets the MITM handler for HTTPS traffic
 func (p *TransparentProxy) SetMITMHandler(handler *MITMHandler) {
 	p.mitmHandler = handler
 	p.mitmEnabled = handler != nil && handler.IsEnabled()
-}
-
-// SetMITMEnabled enables or disables MITM
-func (p *TransparentProxy) SetMITMEnabled(enabled bool) {
-	p.mitmEnabled = enabled
-}
-
-// IsMITMEnabled returns whether MITM is enabled
-func (p *TransparentProxy) IsMITMEnabled() bool {
-	return p.mitmEnabled
 }
 
 // SetOnPanic sets a callback that will be invoked when a goroutine panics.

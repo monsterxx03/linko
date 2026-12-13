@@ -5,8 +5,6 @@ import (
 	"log/slog"
 	"sync"
 	"time"
-
-	"github.com/monsterxx03/linko/pkg/mitm/llm"
 )
 
 // Manager is the main MITM manager
@@ -23,17 +21,15 @@ type Manager struct {
 
 // ManagerConfig contains MITM manager configuration
 type ManagerConfig struct {
-	CACertPath             string
-	CAKeyPath              string
-	CertCacheDir           string
-	SiteCertValidity       time.Duration
-	CACertValidity         time.Duration
-	Enabled                bool
-	MaxBodySize            int64
-	EventHistorySize       int
-	LLMEventHistorySize    int      // Event history size for LLM inspector
-	CustomAnthropicMatches []string // Custom Anthropic API match patterns
-	CustomOpenAIMatches    []string // Custom OpenAI API match patterns
+	CACertPath          string
+	CAKeyPath           string
+	CertCacheDir        string
+	SiteCertValidity    time.Duration
+	CACertValidity      time.Duration
+	Enabled             bool
+	MaxBodySize         int64
+	EventHistorySize    int
+	LLMEventHistorySize int // Event history size for LLM inspector
 }
 
 // NewManager creates a new MITM manager
@@ -80,23 +76,10 @@ func NewManager(config ManagerConfig, logger *slog.Logger) (*Manager, error) {
 
 	// Add both inspectors - they publish to separate event buses
 	// SSEInspector must in the last
-	m.inspector.Add(NewLLMInspector(logger, m.llmEventBus, "", &llm.ProviderMatcher{
-		CustomAnthropicMatches: config.CustomAnthropicMatches,
-		CustomOpenAIMatches:    config.CustomOpenAIMatches,
-	}))
+	m.inspector.Add(NewLLMInspector(logger, m.llmEventBus, ""))
 	m.inspector.Add(NewSSEInspector(logger, m.eventBus, "", config.MaxBodySize))
 
 	return m, nil
-}
-
-// GetCertManager returns the certificate manager
-func (m *Manager) GetCertManager() *CertManager {
-	return m.certManager
-}
-
-// GetSiteCertManager returns the site certificate manager
-func (m *Manager) GetSiteCertManager() *SiteCertManager {
-	return m.siteCertManager
 }
 
 // IsEnabled returns whether MITM is enabled
@@ -106,41 +89,14 @@ func (m *Manager) IsEnabled() bool {
 	return m.enabled
 }
 
-// SetEnabled enables or disables MITM
-func (m *Manager) SetEnabled(enabled bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.enabled = enabled
-}
-
 // GetCACertificatePath returns the CA certificate path
 func (m *Manager) GetCACertificatePath() string {
 	return m.certManager.GetCACertPath()
 }
 
-// ConnectionHandler returns a new connection handler
-func (m *Manager) ConnectionHandler(upstream UpstreamClient) *ConnectionHandler {
-	return NewConnectionHandler(m.siteCertManager, m.logger, upstream, m.inspector, nil)
-}
-
 // ConnectionHandlerWithPeekReader returns a connection handler that uses the provided PeekReader
 func (m *Manager) ConnectionHandlerWithPeekReader(upstream UpstreamClient, peekReader *PeekReader) *ConnectionHandler {
 	return NewConnectionHandler(m.siteCertManager, m.logger, upstream, m.inspector, peekReader)
-}
-
-// Statistics holds MITM statistics
-type Statistics struct {
-	TotalConnections  uint64
-	ActiveConnections uint64
-	InspectedBytes    uint64
-	CertsGenerated    uint64
-}
-
-// GetStatistics returns MITM statistics
-func (m *Manager) GetStatistics() Statistics {
-	return Statistics{
-		CertsGenerated: 0, // TODO: Add atomic counter
-	}
 }
 
 // GetEventBus returns the event bus for traffic events

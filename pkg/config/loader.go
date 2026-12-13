@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/md5"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,16 +69,6 @@ func GenerateConfig(configPath string) error {
 	return SaveConfig(configPath, config)
 }
 
-func GetConfigHash(configPath string) (string, error) {
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return "", err
-	}
-
-	hash := md5.Sum(data)
-	return hex.EncodeToString(hash[:]), nil
-}
-
 func validateConfig(config *Config) error {
 	if config.Server.ListenAddr == "" {
 		return fmt.Errorf("server listen address cannot be empty")
@@ -100,15 +88,6 @@ func validateConfig(config *Config) error {
 
 	return nil
 }
-
-func ConfigExists(configPath string) (bool, error) {
-	_, err := os.Stat(configPath)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 func EnsureDirectories(config *Config) error {
 	dirs := []string{
 		filepath.Dir(config.MITM.CACertPath),

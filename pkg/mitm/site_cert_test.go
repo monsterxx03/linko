@@ -560,58 +560,6 @@ func TestClearCache(t *testing.T) {
 	}
 }
 
-func TestClearDiskCache(t *testing.T) {
-	caCert, caKey := generateTestCA(t)
-	tmpDir := t.TempDir()
-
-	scm, err := NewSiteCertManager(caCert, caKey, tmpDir, time.Hour)
-	if err != nil {
-		t.Fatalf("failed to create SiteCertManager: %v", err)
-	}
-
-	hostname := "diskcache.example.com"
-	cert, _ := scm.generateCertificate(hostname)
-
-	err = scm.saveToDisk(hostname, cert)
-	if err != nil {
-		t.Fatalf("failed to save certificate: %v", err)
-	}
-
-	certPath := filepath.Join(tmpDir, hostname+".crt")
-	keyPath := filepath.Join(tmpDir, hostname+".key")
-
-	if _, err := os.Stat(certPath); os.IsNotExist(err) {
-		t.Fatal("certificate file should exist")
-	}
-
-	err = scm.ClearDiskCache()
-	if err != nil {
-		t.Fatalf("failed to clear disk cache: %v", err)
-	}
-
-	if _, err := os.Stat(certPath); err == nil {
-		t.Error("certificate file should be deleted")
-	}
-	if _, err := os.Stat(keyPath); err == nil {
-		t.Error("key file should be deleted")
-	}
-}
-
-func TestClearDiskCache_Nonexistent(t *testing.T) {
-	caCert, caKey := generateTestCA(t)
-	tmpDir := t.TempDir()
-
-	scm, err := NewSiteCertManager(caCert, caKey, tmpDir, time.Hour)
-	if err != nil {
-		t.Fatalf("failed to create SiteCertManager: %v", err)
-	}
-
-	err = scm.ClearDiskCache()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestConcurrentGetCertificate(t *testing.T) {
 	caCert, caKey := generateTestCA(t)
 	tmpDir := t.TempDir()

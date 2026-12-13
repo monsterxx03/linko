@@ -1,9 +1,7 @@
 package proxy
 
 import (
-	"bufio"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -157,21 +155,4 @@ func (h *MITMHandler) isInWhitelist(domain string) bool {
 	}
 
 	return false
-}
-
-// BufferedReader is a bufio.Reader that allows getting buffered data
-type BufferedReader struct {
-	*bufio.Reader
-}
-
-// NewBufferedReader creates a new BufferedReader
-func NewBufferedReader(r io.Reader) *BufferedReader {
-	return &BufferedReader{
-		Reader: bufio.NewReaderSize(r, 16384),
-	}
-}
-
-// Buffered returns the number of bytes buffered
-func (b *BufferedReader) Buffered() int {
-	return b.Reader.Buffered()
 }

@@ -13,12 +13,10 @@ import (
 )
 
 var (
-	mitmLogLevel       string
-	mitmWhitelist      string
-	mitmForceCIDR      string
-	mitmListenAddr     string
-	mitmAnthropicMatch string
-	mitmOpenAIMatch    string
+	mitmLogLevel   string
+	mitmWhitelist  string
+	mitmForceCIDR  string
+	mitmListenAddr string
 )
 
 var mitmCmd = &cobra.Command{
@@ -62,14 +60,6 @@ func runMITM(cmd *cobra.Command, args []string) {
 
 	if mitmListenAddr != "" {
 		cfg.Server.ListenAddr = mitmListenAddr
-	}
-
-	if mitmAnthropicMatch != "" {
-		cfg.MITM.CustomAnthropicMatches = strings.Split(mitmAnthropicMatch, ",")
-	}
-
-	if mitmOpenAIMatch != "" {
-		cfg.MITM.CustomOpenAIMatches = strings.Split(mitmOpenAIMatch, ",")
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
@@ -137,6 +127,4 @@ func init() {
 	mitmCmd.Flags().StringVar(&mitmWhitelist, "whitelist", "", "Comma-separated list of domains to MITM (e.g., 'example.com,api.example.com')")
 	mitmCmd.Flags().StringVar(&mitmForceCIDR, "force-cidr", "", "Comma-separated list of IPv4 CIDRs to force through the proxy (e.g., '10.20.1.0/24,192.168.5.0/24')")
 	mitmCmd.Flags().StringVar(&mitmListenAddr, "listen", "", "Proxy listen address (default: 127.0.0.1:9810)")
-	mitmCmd.Flags().StringVar(&mitmAnthropicMatch, "anthropic-match", "", "Comma-separated list of custom Anthropic API hostname/path patterns (e.g., 'api.example.com/v1/messages')")
-	mitmCmd.Flags().StringVar(&mitmOpenAIMatch, "openai-match", "", "Comma-separated list of custom OpenAI API hostname/path patterns (e.g., 'api.myai.com/v1/chat/completions')")
 }

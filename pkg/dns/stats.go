@@ -134,23 +134,6 @@ func (c *DNSStatsCollector) aggregateStats() {
 	}
 }
 
-func (c *DNSStatsCollector) GetDomainStats(domain string) (*DomainStats, bool) {
-	c.domainsMu.RLock()
-	defer c.domainsMu.RUnlock()
-	stats, exists := c.domains[domain]
-	return stats, exists
-}
-
-func (c *DNSStatsCollector) GetAllStats() map[string]*DomainStats {
-	c.domainsMu.RLock()
-	defer c.domainsMu.RUnlock()
-	result := make(map[string]*DomainStats)
-	for k, v := range c.domains {
-		result[k] = v.copy()
-	}
-	return result
-}
-
 func (c *DNSStatsCollector) ClearStats() {
 	c.domainsMu.Lock()
 	defer c.domainsMu.Unlock()

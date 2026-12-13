@@ -271,38 +271,10 @@ func (scm *SiteCertManager) generateCertificate(hostname string) (*tls.Certifica
 	}, nil
 }
 
-// ClearCache clears the in-memory certificate cache
+// ClearCache clears the in-memory certificate cache. It has no production
+// caller: tests use it to force a certificate to be reloaded from disk.
 func (scm *SiteCertManager) ClearCache() {
 	scm.cache.mu.Lock()
 	defer scm.cache.mu.Unlock()
 	scm.cache.certs = make(map[string]*CachedCert)
-}
-
-// ClearDiskCache clears all cached certificates from disk
-func (scm *SiteCertManager) ClearDiskCache() error {
-	entries, err := os.ReadDir(scm.cacheDir)
-	if err != nil {
-		return err
-	}
-
-	var errs []error
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".crt") {
-			hostname := strings.TrimSuffix(entry.Name(), ".crt")
-			certPath := filepath.Join(scm.cacheDir, entry.Name())
-			keyPath := filepath.Join(scm.cacheDir, hostname+".key")
-
-			if err := os.Remove(certPath); err != nil {
-				errs = append(errs, fmt.Errorf("failed to remove %s: %w", certPath, err))
-			}
-			if err := os.Remove(keyPath); err != nil {
-				errs = append(errs, fmt.Errorf("failed to remove %s: %w", keyPath, err))
-			}
-		}
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("failed to clear disk cache: %v", errs)
-	}
-	return nil
 }

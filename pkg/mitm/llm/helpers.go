@@ -1,27 +1,9 @@
 package llm
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"strings"
 )
 
-func generateOpenAIConversationHash(messages []OpenAIMessage) string {
-	var data strings.Builder
-	for _, m := range messages {
-		data.WriteString(m.Role + ":")
-		if content, ok := m.Content.(string); ok {
-			data.WriteString(content)
-		}
-		data.WriteString("|")
-	}
-	hash := sha256.Sum256([]byte(data.String()))
-	return hex.EncodeToString(hash[:8])
-}
-
-// extractToolResultContent handles both string and array content for tool results.
-// Anthropic's tool_result content can be a plain string or an array of content blocks.
 func extractToolResultContent(content any) string {
 	switch c := content.(type) {
 	case string:
