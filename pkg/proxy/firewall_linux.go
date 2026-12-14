@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"text/template"
@@ -19,11 +20,18 @@ import (
 const nftConfPath = "/etc/nftables/linko.conf"
 
 type linuxFirewallManager struct {
-	fm *FirewallManager
+	fm            *FirewallManager
+	runCmd        linuxCmdRunner
+	readFile      func(string) ([]byte, error)
+	ipv6StatePath string
 }
 
 func newFirewallManagerImpl(fm *FirewallManager) FirewallManagerInterface {
-	return &linuxFirewallManager{fm: fm}
+	return &linuxFirewallManager{
+		fm:       fm,
+		runCmd:   defaultLinuxCmdRunner,
+		readFile: os.ReadFile,
+	}
 }
 
 func (l *linuxFirewallManager) SetupFirewallRules() error {
@@ -119,13 +127,14 @@ func (l *linuxFirewallManager) SetupFirewallRules() error {
 		return fmt.Errorf("apply nftables rules: %w", err)
 	}
 
+	if l.fm.redirectOpt.ForceIPv4 {
+		l.disableInterfaceIPv6()
+	}
+
 	// 10. Flush conntrack to force re-establishment through new rules
 	l.flushConntrack()
 
 	slog.Info("nftables firewall rules setup complete")
-	// Clean up optional IPv6 reject table before re-applying ruleset.
-	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
-
 	return nil
 }
 
@@ -483,10 +492,11 @@ func (l *linuxFirewallManager) CleanupFirewallRules() error {
 	// cleaned up on the next reboot or by 'linko cleanup'.
 	CleanupLinkoCgroup()
 
-	slog.Info("nftables firewall rules cleaned up")
-	// Clean up optional IPv6 reject table before re-applying ruleset.
-	_ = exec.Command("sudo", "nft", "delete", "table", "ip6", "linko_v6").Run()
+	if err := l.restoreInterfaceIPv6(); err != nil {
+		slog.Warn("failed to restore Linux IPv6 sysctl setting", "error", err)
+	}
 
+	slog.Info("nftables firewall rules cleaned up")
 	return nil
 }
 

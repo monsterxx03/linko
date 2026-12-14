@@ -57,6 +57,16 @@ func runCleanup(cmd *cobra.Command, args []string) {
 	proxy.CleanupLinkoCgroup()
 	fmt.Println("  OK: cgroup cleanup attempted")
 
+	// Step 4: Restore IPv6 sysctl if disabled by linko
+	fmt.Println("Restoring IPv6 settings (if saved)...")
+	if err := proxy.RestoreIPv6Rules(); err != nil {
+		slog.Error("failed to restore IPv6 settings", "error", err)
+		fmt.Printf("  FAILED: %v\n", err)
+		hasError = true
+	} else {
+		fmt.Println("  OK: IPv6 settings restored")
+	}
+
 	// Summary
 	fmt.Println()
 	if !hasError {

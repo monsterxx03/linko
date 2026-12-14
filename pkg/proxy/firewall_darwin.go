@@ -28,6 +28,7 @@ type darwinFirewallManager struct {
 	runCmd        darwinCmdRunner
 	readFile      func(string) ([]byte, error)
 	pfEnabledByUs bool
+	ipv6StatePath string
 }
 
 func defaultDarwinCmdRunner(ctx context.Context, stdin string, name string, args ...string) (string, string, error) {
@@ -110,6 +111,10 @@ func (d *darwinFirewallManager) SetupFirewallRules() error {
 	slog.Info("enabling pf...")
 	if err := d.enablePf(); err != nil {
 		return fmt.Errorf("failed to enable pf: %w", err)
+	}
+
+	if d.fm.redirectOpt.ForceIPv4 {
+		d.disableInterfaceIPv6(d.getDefaultInterface())
 	}
 
 	slog.Info("killing existing pf states for redirected ports...")
@@ -262,6 +267,10 @@ func (d *darwinFirewallManager) CleanupFirewallRules() error {
 
 	if err := d.removePfAnchorLine(); err != nil {
 		slog.Warn("failed to remove anchor line from /etc/pf.conf", "error", err)
+	}
+
+	if err := d.restoreInterfaceIPv6(); err != nil {
+		slog.Warn("failed to restore IPv6 interface configuration", "error", err)
 	}
 
 	return nil

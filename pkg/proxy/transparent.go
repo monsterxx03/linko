@@ -55,7 +55,6 @@ func (p *TransparentProxy) Start() error {
 	}
 
 	p.server = listener
-
 	p.wg.Go(p.acceptLoop)
 
 	if p.upstream.IsEnabled() {

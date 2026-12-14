@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/monsterxx03/linko/pkg/proxy"
 	"github.com/spf13/cobra"
 )
 
@@ -79,6 +80,16 @@ func runCleanup(cmd *cobra.Command, args []string) {
 		hasError = true
 	} else {
 		fmt.Println("  OK: anchor line removed")
+	}
+
+	// Step 5: Restore IPv6 if disabled by linko
+	fmt.Println("Restoring IPv6 settings (if saved)...")
+	if err := proxy.RestoreIPv6Rules(); err != nil {
+		slog.Error("failed to restore IPv6 settings", "error", err)
+		fmt.Printf("  FAILED: %v\n", err)
+		hasError = true
+	} else {
+		fmt.Println("  OK: IPv6 settings restored")
 	}
 
 	// Summary
