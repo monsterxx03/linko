@@ -48,7 +48,9 @@ var sensitiveHeaderNames = map[string]struct{}{
 	"x-session-id":        {},
 }
 
-// MetaLine is the first line of every .linko.jsonl recording file.
+// MetaLine is the first line of every .linko.jsonl recording file. StartedAt
+// is the timeline origin, i.e. the instant the first event was recorded; event
+// offsets are measured from it, so recordings never begin with idle time.
 type MetaLine struct {
 	Type      string    `json:"type"`
 	Version   int       `json:"version"`
@@ -132,18 +134,21 @@ func MaskTrafficJSON(raw []byte) []byte {
 
 // FileWriter appends recorded timeline events safely to a single .linko.jsonl file.
 type FileWriter struct {
-	mu         sync.Mutex
-	file       *os.File
-	buf        *bufio.Writer
-	path       string
-	masked     bool
-	startedAt  time.Time
-	eventCount int64
-	closed     bool
+	mu          sync.Mutex
+	file        *os.File
+	buf         *bufio.Writer
+	path        string
+	masked      bool
+	createdAt   time.Time
+	origin      time.Time
+	metaWritten bool
+	eventCount  int64
+	closed      bool
 }
 
-// NewFileWriter opens or creates path, writes the metadata header line, and
-// prepares the writer for append-only event recording.
+// NewFileWriter creates path and prepares the writer for append-only event
+// recording. The metadata line is deferred until the first event arrives, so
+// the metadata's timestamp can be the timeline origin.
 func NewFileWriter(path string, masked bool) (*FileWriter, error) {
 	if path == "" {
 		return nil, errors.New("recording output path is required")
@@ -158,26 +163,32 @@ func NewFileWriter(path string, masked bool) (*FileWriter, error) {
 		return nil, fmt.Errorf("create recording file: %w", err)
 	}
 
-	now := time.Now().UTC()
-	w := &FileWriter{
+	return &FileWriter{
 		file:      f,
 		buf:       bufio.NewWriterSize(f, 32*1024),
 		path:      path,
 		masked:    masked,
-		startedAt: now,
-	}
+		createdAt: time.Now().UTC(),
+	}, nil
+}
 
+// writeMetaLocked writes the metadata header line once, anchored to the
+// timeline origin (or the file creation time when nothing was recorded).
+func (w *FileWriter) writeMetaLocked(startedAt time.Time) error {
+	if w.metaWritten {
+		return nil
+	}
 	meta := MetaLine{
 		Type:      "meta",
 		Version:   FormatVersion,
-		StartedAt: now,
-		Masked:    masked,
+		StartedAt: startedAt,
+		Masked:    w.masked,
 	}
 	if err := w.writeJSONLine(meta); err != nil {
-		_ = f.Close()
-		return nil, err
+		return err
 	}
-	return w, nil
+	w.metaWritten = true
+	return nil
 }
 
 func (w *FileWriter) writeJSONLine(v any) error {
@@ -213,7 +224,16 @@ func (w *FileWriter) WriteEvent(channel, eventName string, data []byte) error {
 		return errors.New("recording writer is closed")
 	}
 
-	offsetMs := max(time.Since(w.startedAt).Milliseconds(), 0)
+	// The first event defines the timeline origin, so leading idle time between
+	// pressing record and the first traffic never lands in the file.
+	if w.origin.IsZero() {
+		w.origin = time.Now().UTC()
+	}
+	if err := w.writeMetaLocked(w.origin); err != nil {
+		return err
+	}
+
+	offsetMs := max(time.Since(w.origin).Milliseconds(), 0)
 	entry := EventLine{
 		Type:     "event",
 		OffsetMs: offsetMs,
@@ -240,7 +260,8 @@ func (w *FileWriter) Path() string {
 	return w.path
 }
 
-// Close flushes buffered data and closes the underlying file.
+// Close flushes buffered data and closes the underlying file. A recording that
+// never saw an event still gets its metadata line, timestamped at creation.
 func (w *FileWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -248,9 +269,10 @@ func (w *FileWriter) Close() error {
 		return nil
 	}
 	w.closed = true
+	metaErr := w.writeMetaLocked(w.createdAt)
 	flushErr := w.buf.Flush()
 	closeErr := w.file.Close()
-	return errors.Join(flushErr, closeErr)
+	return errors.Join(metaErr, flushErr, closeErr)
 }
 
 // BusRecorder records events from live traffic and LLM EventBuses into a file.
@@ -296,7 +318,7 @@ func (r *BusRecorder) Start(outputPath string, masked bool) error {
 
 	r.active = true
 	r.writer = w
-	r.lastStart = w.startedAt
+	r.lastStart = w.createdAt
 	r.lastMasked = masked
 
 	if r.trafficBus != nil {

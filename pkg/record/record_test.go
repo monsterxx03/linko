@@ -171,6 +171,82 @@ func TestRecordSSEStreams(t *testing.T) {
 	}
 }
 
+func TestFileWriterStartsTimelineAtFirstEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trim.linko.jsonl")
+	w, err := NewFileWriter(path, false)
+	if err != nil {
+		t.Fatalf("NewFileWriter failed: %v", err)
+	}
+	createdAt := w.createdAt
+
+	// Idle time between pressing record and the first traffic must not be recorded.
+	time.Sleep(120 * time.Millisecond)
+	if err := w.WriteEvent(ChannelTraffic, "traffic", []byte(`{"id":"t1"}`)); err != nil {
+		t.Fatalf("WriteEvent failed: %v", err)
+	}
+	if err := w.WriteEvent(ChannelTraffic, "traffic", []byte(`{"id":"t2"}`)); err != nil {
+		t.Fatalf("WriteEvent failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	lines := readNonEmptyLines(t, path)
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3 (meta + 2 events)", len(lines))
+	}
+
+	var meta MetaLine
+	if err := json.Unmarshal([]byte(lines[0]), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if !meta.StartedAt.After(createdAt.Add(100 * time.Millisecond)) {
+		t.Errorf("meta started_at = %v, want timeline origin after the 120ms idle, createdAt = %v", meta.StartedAt, createdAt)
+	}
+
+	var first EventLine
+	if err := json.Unmarshal([]byte(lines[1]), &first); err != nil {
+		t.Fatalf("unmarshal first event: %v", err)
+	}
+	if first.OffsetMs != 0 {
+		t.Errorf("first event offset = %d, want 0", first.OffsetMs)
+	}
+
+	var second EventLine
+	if err := json.Unmarshal([]byte(lines[2]), &second); err != nil {
+		t.Fatalf("unmarshal second event: %v", err)
+	}
+	if second.OffsetMs < first.OffsetMs {
+		t.Errorf("second event offset = %d, want >= %d", second.OffsetMs, first.OffsetMs)
+	}
+}
+
+func TestFileWriterWithoutEventsWritesMetaOnClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.linko.jsonl")
+	w, err := NewFileWriter(path, true)
+	if err != nil {
+		t.Fatalf("NewFileWriter failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	lines := readNonEmptyLines(t, path)
+	if len(lines) != 1 {
+		t.Fatalf("got %d lines, want 1 (meta only)", len(lines))
+	}
+	var meta MetaLine
+	if err := json.Unmarshal([]byte(lines[0]), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if meta.Type != "meta" || !meta.Masked {
+		t.Errorf("unexpected meta: %+v", meta)
+	}
+	if !meta.StartedAt.Equal(w.createdAt) {
+		t.Errorf("meta started_at = %v, want createdAt %v", meta.StartedAt, w.createdAt)
+	}
+}
+
 func readNonEmptyLines(t *testing.T, path string) []string {
 	t.Helper()
 	f, err := os.Open(path)
