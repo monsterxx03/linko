@@ -47,6 +47,7 @@ type StatefulStreamProvider interface {
 func FindProvider(hostname, path string, body []byte, logger *slog.Logger) Provider {
 	providers := []Provider{
 		anthropicProvider{logger: logger},
+		openaiResponsesProvider{logger: logger},
 		openaiProvider{logger: logger},
 		geminiProvider{logger: logger},
 	}

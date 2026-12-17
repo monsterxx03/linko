@@ -153,6 +153,11 @@ type openaiProvider struct {
 }
 
 func (o openaiProvider) Match(hostname, path string, body []byte) bool {
+	// Responses API requests are handled by openaiResponsesProvider.
+	if strings.HasSuffix(strings.SplitN(path, "?", 2)[0], "/responses") {
+		return false
+	}
+
 	if strings.Contains(hostname, "api.openai.com") ||
 		strings.Contains(hostname, "openai.azure.com") ||
 		strings.Contains(path, "/chat/completions") {

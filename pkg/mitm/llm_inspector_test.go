@@ -929,3 +929,68 @@ func TestLLMInspector_StreamingPreservesInputTokensAndThinking(t *testing.T) {
 	}
 	assertLLMStateCleared(t, insp, requestID)
 }
+
+func TestLLMInspector_ResponsesSSEStream(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "") // real HTTPProcessor
+	const connID = "conn-resp"
+	requestID := connID + "-1"
+
+	reqBody := `{"model":"gpt-5-codex","instructions":"You are Codex.","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"weather?"}]}]}`
+	req := fmt.Sprintf("POST /v1/responses HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Type: application/json\r\nSession_id: 019be154-1c16-71c2-8759-c3314ed74fa9\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(req), "chatgpt.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+
+	sub := eventBus.SubscribeWithName("test")
+	defer eventBus.Unsubscribe(sub)
+
+	chunk1 := sseResponseHeaders +
+		"event: response.reasoning_summary_text.delta\n" +
+		"data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"Checking weather.\"}\n\n" +
+		"event: response.output_item.added\n" +
+		"data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_w1\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n" +
+		"event: response.function_call_arguments.delta\n" +
+		"data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"city\\\":\"}\n\n"
+	chunk2 := "event: response.function_call_arguments.delta\n" +
+		"data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"\\\"SF\\\"}\"}\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"output_index\":2,\"delta\":\"It's sunny.\"}\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":36,\"output_tokens\":8,\"total_tokens\":44}}}\n\n"
+
+	for i, chunk := range []string{chunk1, chunk2} {
+		if _, err := inspector.Inspect(DirectionServerToClient, []byte(chunk), "chatgpt.com", connID, requestID); err != nil {
+			t.Fatalf("chunk %d inspect failed: %v", i, err)
+		}
+	}
+
+	_, messages := decodeLLMEvents(t, sub)
+	if len(messages) == 0 {
+		t.Fatal("no assistant llm_message event published")
+	}
+	finalMsg := messages[len(messages)-1]
+	const wantConv = "openai-019be154-1c16-71c2-8759-c3314ed74fa9"
+	if finalMsg.ConversationID != wantConv {
+		t.Errorf("ConversationID = %q, want %q", finalMsg.ConversationID, wantConv)
+	}
+	if finalMsg.TotalTokens != 44 {
+		t.Errorf("TotalTokens = %d, want 44", finalMsg.TotalTokens)
+	}
+	if len(finalMsg.Message.Content) != 1 || finalMsg.Message.Content[0] != "It's sunny." {
+		t.Errorf("Content = %#v, want It's sunny.", finalMsg.Message.Content)
+	}
+	if finalMsg.Message.Thinking != "Checking weather." {
+		t.Errorf("Thinking = %q, want Checking weather.", finalMsg.Message.Thinking)
+	}
+	if len(finalMsg.Message.ToolCalls) != 1 {
+		t.Fatalf("ToolCalls = %#v, want 1 call", finalMsg.Message.ToolCalls)
+	}
+	call := finalMsg.Message.ToolCalls[0]
+	if call.ID != "call_w1" || call.Function.Name != "get_weather" || call.Function.Arguments != `{"city":"SF"}` {
+		t.Errorf("tool call = %+v, want call_w1 get_weather {\"city\":\"SF\"}", call)
+	}
+
+	assertLLMStateCleared(t, inspector, requestID)
+}

@@ -235,11 +235,11 @@ When you make requests to supported LLM providers through the MITM proxy, the ad
 |----------|-----|-----------|
 | Anthropic | Messages API | Yes |
 | OpenAI | Chat Completions API | Yes |
-| OpenAI | Responses API | Not yet |
+| OpenAI | Responses API | Yes |
 | Google Gemini | Generate Content API | Yes |
 | Google Gemini | Cloud Code API | Yes |
 
-For OpenAI-compatible APIs (e.g., OpenAI, Azure OpenAI, Ollama, DeepSeek), Linko supports the `/chat/completions` endpoint.
+For OpenAI-compatible APIs (e.g., OpenAI, Azure OpenAI, Ollama, DeepSeek), Linko supports the `/chat/completions` endpoint. The `/responses` endpoint (OpenAI Responses API, used by Codex CLI) is supported as well.
 
 ## TUI Traffic Monitor
 
