@@ -409,6 +409,13 @@ func (o openaiResponsesProvider) ParseResponse(_ string, body []byte) (*LLMRespo
 		}, nil
 	}
 
+	// Reject bodies that are not a Responses response object (e.g. the JSON
+	// returned by a listing/get endpoint on the same path), so they do not
+	// surface as an empty assistant message.
+	if resp.Object != "response" && resp.ID == "" && resp.Status == "" && len(resp.Output) == 0 {
+		return nil, fmt.Errorf("body is not an OpenAI Responses response")
+	}
+
 	var contentBuilder strings.Builder
 	var thinkingParts []string
 	var toolCalls []ToolCall

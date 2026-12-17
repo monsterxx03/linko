@@ -232,6 +232,13 @@ func TestOpenAIResponsesParseResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("non-response body", func(t *testing.T) {
+		body := `{"object":"list","data":[{"id":"resp_1"}]}`
+		if _, err := provider.ParseResponse("/v1/responses", []byte(body)); err == nil {
+			t.Error("ParseResponse() error = nil, want error for non-response body")
+		}
+	})
+
 	t.Run("api error", func(t *testing.T) {
 		body := `{"error":{"message":"Invalid model","type":"invalid_request_error","code":"model_not_found"}}`
 		resp, err := provider.ParseResponse("/v1/responses", []byte(body))
