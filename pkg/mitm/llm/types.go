@@ -126,6 +126,10 @@ type RequestInfo struct {
 	Messages       []LLMMessage
 	SystemPrompts  []string
 	Tools          []ToolDef
+	// Skip marks a request that should not be shown as a conversation
+	// (e.g. Antigravity title generation / tab completions). Its response
+	// is dropped as well.
+	Skip bool
 }
 
 // GeminiRequest represents a Gemini API request
@@ -148,6 +152,7 @@ type GeminiPart struct {
 	ThoughtSignature string              `json:"thoughtSignature,omitempty"` // thinking content from Gemini
 	FunctionCall     *GeminiFunctionCall `json:"functionCall,omitempty"`
 	FunctionResponse *struct {
+		ID       string `json:"id,omitempty"`
 		Name     string `json:"name"`
 		Response any    `json:"response"`
 	} `json:"functionResponse,omitempty"`
@@ -174,11 +179,9 @@ type GeminiConfig struct {
 }
 
 type GeminiResponse struct {
-	Candidates     []GeminiCandidate `json:"candidates"`
-	PromptFeedback *struct {
-		BlockReason string `json:"blockReason,omitempty"`
-	} `json:"promptFeedback,omitempty"`
-	UsageMetadata *GeminiUsageMetadata `json:"usageMetadata,omitempty"`
+	Candidates     []GeminiCandidate     `json:"candidates"`
+	PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+	UsageMetadata  *GeminiUsageMetadata  `json:"usageMetadata,omitempty"`
 }
 
 type GeminiCandidate struct {
@@ -192,38 +195,49 @@ type GeminiUsageMetadata struct {
 	PromptTokenCount       int `json:"promptTokenCount"`
 	CandidatesTokenCount   int `json:"candidatesTokenCount"`
 	TotalTokenCount        int `json:"totalTokenCount"`
+	ThoughtsTokenCount     int `json:"thoughtsTokenCount,omitempty"`
 	PromptTokenDetails     any `json:"promptTokenDetails,omitempty"`
 	CandidatesTokenDetails any `json:"candidatesTokenDetails,omitempty"`
 }
 
+type GeminiPromptFeedback struct {
+	BlockReason string `json:"blockReason,omitempty"`
+}
+
 type GeminiStreamChunk struct {
-	Candidates    []GeminiCandidate    `json:"candidates"`
-	UsageMetadata *GeminiUsageMetadata `json:"usageMetadata,omitempty"`
-	ModelVersion  string               `json:"modelVersion,omitempty"`
+	Candidates     []GeminiCandidate     `json:"candidates"`
+	PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+	UsageMetadata  *GeminiUsageMetadata  `json:"usageMetadata,omitempty"`
+	ModelVersion   string                `json:"modelVersion,omitempty"`
 }
 
 // CloudCodeResponse represents response from cloudcode-pa.googleapis.com
 // The candidates field is nested under "response" key
 type CloudCodeResponse struct {
 	Response struct {
-		Candidates    []GeminiCandidate    `json:"candidates"`
-		UsageMetadata *GeminiUsageMetadata `json:"usageMetadata,omitempty"`
+		Candidates     []GeminiCandidate     `json:"candidates"`
+		PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+		UsageMetadata  *GeminiUsageMetadata  `json:"usageMetadata,omitempty"`
 	} `json:"response"`
 }
 
 type CloudCodeStreamChunk struct {
 	Response struct {
-		Candidates    []GeminiCandidate    `json:"candidates"`
-		UsageMetadata *GeminiUsageMetadata `json:"usageMetadata,omitempty"`
+		Candidates     []GeminiCandidate     `json:"candidates"`
+		PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+		UsageMetadata  *GeminiUsageMetadata  `json:"usageMetadata,omitempty"`
 	} `json:"response"`
 }
 
 // CloudCodeRequest represents request to cloudcode-pa.googleapis.com
 // The contents are nested under "request" key, but model is at top level
 type CloudCodeRequest struct {
-	Model        string `json:"model"`
-	Project      string `json:"project"`
-	UserPromptID string `json:"user_prompt_id"`
+	Model        string            `json:"model"`
+	Project      string            `json:"project"`
+	UserPromptID string            `json:"user_prompt_id"`
+	RequestID    string            `json:"requestId,omitempty"`
+	RequestType  string            `json:"requestType,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
 	Request      struct {
 		Contents          []GeminiContent  `json:"contents"`
 		SystemInstruction *GeminiContent   `json:"systemInstruction,omitempty"`
@@ -234,6 +248,7 @@ type CloudCodeRequest struct {
 
 // CloudCodeTools represents the tools structure in CloudCode API
 // Format: {"functionDeclarations": [{name, description, parametersJsonSchema}]}
+// Antigravity uses "parameters" instead of "parametersJsonSchema" on each declaration.
 type CloudCodeTools struct {
 	FunctionDeclarations []CloudCodeFunction `json:"functionDeclarations"`
 }
@@ -242,4 +257,5 @@ type CloudCodeFunction struct {
 	Name                 string         `json:"name"`
 	Description          string         `json:"description,omitempty"`
 	ParametersJsonSchema map[string]any `json:"parametersJsonSchema"`
+	Parameters           map[string]any `json:"parameters,omitempty"`
 }

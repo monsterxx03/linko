@@ -419,6 +419,9 @@ func assertLLMStateCleared(t *testing.T, inspector *LLMInspector, requestID stri
 	if _, ok := inspector.streamStates.Load(requestID); ok {
 		t.Error("streamStates entry not cleared")
 	}
+	if _, ok := inspector.ignoredRequests.Load(requestID); ok {
+		t.Error("ignoredRequests entry not cleared")
+	}
 	if _, ok := inspector.httpProc.GetPendingMessage(requestID); ok {
 		t.Error("httpProc pending entry not cleared")
 	}
@@ -993,4 +996,80 @@ func TestLLMInspector_ResponsesSSEStream(t *testing.T) {
 	}
 
 	assertLLMStateCleared(t, inspector, requestID)
+}
+
+func TestLLMInspector_AntigravitySkipsNoiseRequests(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "") // real HTTPProcessor
+
+	sub := eventBus.Subscribe()
+	defer eventBus.Unsubscribe(sub)
+
+	// Title generation (requestType checkpoint) on the same endpoint as chat.
+	const connID = "conn-agy"
+	requestID := connID + "-1"
+	reqBody := `{"project":"aicode-consumers","requestType":"checkpoint","model":"gemini-4-flash-lite","request":{"contents":[{"role":"user","parts":[{"text":"Fix bug"}]}]}}`
+	req := fmt.Sprintf("POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(req), "daily-cloudcode-pa.googleapis.com", connID, requestID); err != nil {
+		t.Fatalf("request inspect failed: %v", err)
+	}
+	if _, ok := inspector.ignoredRequests.Load(requestID); !ok {
+		t.Fatal("expected checkpoint request to be marked ignored")
+	}
+	if _, ok := inspector.conversationIDs.Load(requestID); ok {
+		t.Error("ignored request must not cache a conversation ID")
+	}
+
+	stream := sseResponseHeaders +
+		"data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Fix bug\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}}\n\n"
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(stream), "daily-cloudcode-pa.googleapis.com", connID, requestID); err != nil {
+		t.Fatalf("stream inspect failed: %v", err)
+	}
+
+	// Tab completion with a plain JSON response must be dropped as well.
+	const connID2 = "conn-agy2"
+	requestID2 := connID2 + "-1"
+	reqBody2 := `{"project":"aicode-consumers","requestType":"tab","model":"tab_flash_lite_preview","request":{"contents":[{"role":"user","parts":[{"text":"func main() {"}]}]}}`
+	req2 := fmt.Sprintf("POST /v1internal:streamGenerateContent HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(reqBody2), reqBody2)
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(req2), "daily-cloudcode-pa.googleapis.com", connID2, requestID2); err != nil {
+		t.Fatalf("request2 inspect failed: %v", err)
+	}
+	resp2Body := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"}"}]},"finishReason":"STOP"}]}}`
+	resp2 := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(resp2Body), resp2Body)
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(resp2), "daily-cloudcode-pa.googleapis.com", connID2, requestID2); err != nil {
+		t.Fatalf("response2 inspect failed: %v", err)
+	}
+	assertLLMStateCleared(t, inspector, requestID2)
+
+	if got := countLLMEvents(t, sub); got != 0 {
+		t.Fatalf("published %d LLM events for ignored requests, want 0", got)
+	}
+
+	// The ignored SSE stream keeps its marker until the connection closes.
+	inspector.OnConnectionClosed(connID)
+	assertLLMStateCleared(t, inspector, requestID)
+}
+
+func countLLMEvents(t *testing.T, sub *Subscriber) int {
+	t.Helper()
+	count := 0
+	for {
+		select {
+		case pe := <-sub.Channel:
+			if pe.Err != nil {
+				t.Fatalf("serialization error: %v", pe.Err)
+			}
+			var event TrafficEvent
+			if err := json.Unmarshal(pe.Data, &event); err != nil {
+				t.Fatalf("bad payload: %v", err)
+			}
+			switch event.Direction {
+			case "llm_token", "llm_message", "llm_error", "conversation":
+				count++
+			}
+		default:
+			return count
+		}
+	}
 }

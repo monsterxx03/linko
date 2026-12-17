@@ -162,41 +162,44 @@ func convertGeminiMessages(contents []GeminiContent) []LLMMessage {
 	var result []LLMMessage
 	for _, c := range contents {
 		var contentParts []string
+		var thinkingParts []string
 		var toolCalls []ToolCall
 		var toolResults []ToolResult
 
 		for _, part := range c.Parts {
 			if part.Text != "" {
-				contentParts = append(contentParts, part.Text)
+				if part.Thought {
+					thinkingParts = append(thinkingParts, part.Text)
+				} else {
+					contentParts = append(contentParts, part.Text)
+				}
 			}
 
 			// Handle function call (model calling a tool)
 			if part.FunctionCall != nil {
-				// Args can be string or object (CloudCode uses object)
-				argsStr := ""
-				switch a := part.FunctionCall.Args.(type) {
-				case string:
-					argsStr = a
-				case map[string]any:
-					argsJSON, _ := json.Marshal(a)
-					argsStr = string(argsJSON)
+				callID := part.FunctionCall.ID
+				if callID == "" {
+					callID = part.FunctionCall.Name
 				}
 				toolCalls = append(toolCalls, ToolCall{
-					ID:   part.FunctionCall.ID,
+					ID:   callID,
 					Type: "function",
 					Function: FunctionCall{
 						Name:      part.FunctionCall.Name,
-						Arguments: argsStr,
+						Arguments: geminiFunctionArgs(part.FunctionCall.Args),
 					},
 				})
 			}
 
 			// Handle function response (tool result from user)
 			if part.FunctionResponse != nil {
-				responseJSON, _ := json.Marshal(part.FunctionResponse.Response)
+				toolUseID := part.FunctionResponse.ID
+				if toolUseID == "" {
+					toolUseID = part.FunctionResponse.Name
+				}
 				toolResults = append(toolResults, ToolResult{
-					ToolUseID: part.FunctionResponse.Name,
-					Content:   string(responseJSON),
+					ToolUseID: toolUseID,
+					Content:   geminiFunctionResponseContent(part.FunctionResponse.Response),
 				})
 			}
 		}
@@ -215,11 +218,31 @@ func convertGeminiMessages(contents []GeminiContent) []LLMMessage {
 		result = append(result, LLMMessage{
 			Role:        role,
 			Content:     contentParts,
+			Thinking:    strings.Join(thinkingParts, "\n"),
 			ToolCalls:   toolCalls,
 			ToolResults: toolResults,
 		})
 	}
 	return result
+}
+
+// geminiFunctionResponseContent reads a tool result payload. Antigravity
+// wraps it as {"output": "..."}; unwrap that single field for readability and
+// fall back to JSON for any other shape.
+func geminiFunctionResponseContent(response any) string {
+	if response == nil {
+		return ""
+	}
+	if m, ok := response.(map[string]any); ok && len(m) == 1 {
+		if text, ok := m["output"].(string); ok {
+			return text
+		}
+	}
+	responseJSON, err := json.Marshal(response)
+	if err != nil {
+		return ""
+	}
+	return string(responseJSON)
 }
 
 func convertOpenAIMessages(messages []OpenAIMessage) []LLMMessage {

@@ -17,9 +17,9 @@ import (
 // LLMInspector parses LLM API traffic and publishes structured events
 type LLMInspector struct {
 	*BaseInspector
-	logger             *slog.Logger
-	eventBus           *EventBus
-	httpProc           HTTPProcessorInterface
+	logger              *slog.Logger
+	eventBus            *EventBus
+	httpProc            HTTPProcessorInterface
 	requestPaths        sync.Map // requestID -> string (path)
 	conversationIDs     sync.Map // requestID -> string (conversationID)
 	processedBytes      sync.Map // requestID -> int (last processed byte position)
@@ -27,6 +27,7 @@ type LLMInspector struct {
 	accumulatedThinking sync.Map // requestID -> string (accumulated thinking for streaming)
 	toolCalls           sync.Map // requestID -> *streamToolCalls (accumulated tool calls)
 	streamStates        sync.Map // requestID -> *llm.StreamState (per-stream parser state)
+	ignoredRequests     sync.Map // requestID -> bool (requests skipped from the conversation view)
 }
 
 // streamToolCalls accumulates tool calls of one streaming response across
@@ -198,6 +199,13 @@ func (l *LLMInspector) processCompleteRequest(httpMsg *HTTPMessage, requestID st
 		return
 	}
 
+	// Requests marked as noise (e.g. Antigravity title / tab completions)
+	// are remembered so their responses are dropped as well.
+	if reqInfo.Skip {
+		l.ignoredRequests.Store(requestID, true)
+		return
+	}
+
 	// 缓存 conversationID，用于响应处理时匹配
 	l.conversationIDs.Store(requestID, reqInfo.ConversationID)
 
@@ -253,6 +261,10 @@ func (l *LLMInspector) inspectResponse(inputData []byte, hostname string, reques
 func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, requestID string, clearHTTPProc bool) ([]byte, bool, error) {
 	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 || !httpMsg.HasDecodedBody() {
+		return bodyBytes, false, nil
+	}
+
+	if _, ignored := l.ignoredRequests.Load(requestID); ignored {
 		return bodyBytes, false, nil
 	}
 
@@ -391,6 +403,7 @@ func (l *LLMInspector) clearRequestState(requestID string) {
 	l.processedBytes.Delete(requestID)
 	l.toolCalls.Delete(requestID)
 	l.streamStates.Delete(requestID)
+	l.ignoredRequests.Delete(requestID)
 }
 
 // OnConnectionClosed purges all per-connection state when a connection
@@ -405,6 +418,7 @@ func (l *LLMInspector) OnConnectionClosed(connectionID string) {
 	deleteKeysByPrefix(&l.accumulatedThinking, prefix)
 	deleteKeysByPrefix(&l.toolCalls, prefix)
 	deleteKeysByPrefix(&l.streamStates, prefix)
+	deleteKeysByPrefix(&l.ignoredRequests, prefix)
 	l.httpProc.ClearPendingByPrefix(prefix)
 }
 
@@ -431,6 +445,11 @@ func (l *LLMInspector) loadToolCalls(requestID string) *streamToolCalls {
 // processCompleteResponse processes regular JSON responses
 func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname string, requestID string) {
 	defer l.clearRequestState(requestID)
+
+	if _, ignored := l.ignoredRequests.Load(requestID); ignored {
+		l.httpProc.ClearPending(requestID)
+		return
+	}
 
 	bodyBytes := httpMsg.DecodedBody()
 	if len(bodyBytes) == 0 {
