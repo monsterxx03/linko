@@ -210,7 +210,7 @@ const antigravityAgentRequestBody = `{
 				{"thought": true, "text": "Let me look around."},
 				{"functionCall": {"name": "run_command", "args": {"CommandLine": "ls"}, "id": "call_1"}}
 			]},
-			{"role": "user", "parts": [
+			{"role": "model", "parts": [
 				{"functionResponse": {"id": "call_1", "name": "run_command", "response": {"output": "main.go\n"}}}
 			]}
 		],
@@ -267,6 +267,9 @@ func TestGeminiAntigravityParseFullRequest(t *testing.T) {
 		t.Errorf("Messages[1].ToolCalls = %#v", assistant.ToolCalls)
 	}
 	toolMsg := info.Messages[2]
+	if toolMsg.Role != "user" {
+		t.Errorf("Messages[2].Role = %q, want user for functionResponse-only turn", toolMsg.Role)
+	}
 	if len(toolMsg.ToolResults) != 1 || toolMsg.ToolResults[0].ToolUseID != "call_1" || toolMsg.ToolResults[0].Content != "main.go\n" {
 		t.Errorf("Messages[2].ToolResults = %#v, want call_1 with unwrapped output", toolMsg.ToolResults)
 	}

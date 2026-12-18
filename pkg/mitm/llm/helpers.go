@@ -214,6 +214,14 @@ func convertGeminiMessages(contents []GeminiContent) []LLMMessage {
 		if role == "model" {
 			role = "assistant"
 		}
+		// Antigravity's CloudCode requests label functionResponse turns as
+		// "model" too. A turn that only carries tool results is a tool/user
+		// message; treating it as assistant makes it a blank bubble in the UI
+		// (tool_results are only rendered for the user role).
+		if role == "assistant" && len(toolResults) > 0 && len(toolCalls) == 0 &&
+			len(contentParts) == 0 && len(thinkingParts) == 0 {
+			role = "user"
+		}
 
 		result = append(result, LLMMessage{
 			Role:        role,
