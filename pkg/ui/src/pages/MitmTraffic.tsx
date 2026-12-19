@@ -4,7 +4,27 @@ import { TrafficEvent } from '../contexts/SSEContext';
 import { TrafficHeader, TrafficControls, TrafficItem } from '../components/mitm';
 
 function MitmTraffic() {
-  const { events, isConnected, isPlayback, error, search, setSearch, clear, reconnect } = useTraffic();
+  const {
+    events,
+    totalCount,
+    isConnected,
+    isPlayback,
+    error,
+    search,
+    setSearch,
+    statusClasses,
+    toggleStatusClass,
+    method,
+    setMethod,
+    hostname,
+    setHostname,
+    availableMethods,
+    availableHostnames,
+    hasActiveFilters,
+    clearFilters,
+    clear,
+    reconnect,
+  } = useTraffic();
   const [bodyToggleVer, setBodyToggleVer] = useState(0);
   const [bodyExpanded, setBodyExpanded] = useState(true);
   const listRef = useRef<HTMLDivElement>(null);
@@ -24,6 +44,7 @@ function MitmTraffic() {
         isConnected={isConnected || isPlayback}
         error={error}
         eventCount={events.length}
+        totalCount={totalCount}
         bodyExpanded={bodyExpanded}
         onToggleBodies={handleToggleBodies}
         onClear={clear}
@@ -33,6 +54,18 @@ function MitmTraffic() {
       <TrafficControls
         search={search}
         onSearchChange={handleSearchChange}
+        statusClasses={statusClasses}
+        onToggleStatusClass={toggleStatusClass}
+        methods={availableMethods}
+        method={method}
+        onMethodChange={setMethod}
+        hostnames={availableHostnames}
+        hostname={hostname}
+        onHostnameChange={setHostname}
+        hasActiveFilters={hasActiveFilters}
+        onClearFilters={clearFilters}
+        shownCount={events.length}
+        totalCount={totalCount}
       />
 
       <div className="bg-white rounded-xl border border-bg-200 shadow-sm overflow-hidden flex-1 min-h-0 flex flex-col">
@@ -73,8 +106,17 @@ function MitmTraffic() {
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                   </svg>
                 </div>
-                <p className="text-bg-400">No traffic data available</p>
-                <p className="text-xs text-bg-300 mt-1">Traffic will appear here when requests are captured</p>
+                {totalCount > 0 ? (
+                  <>
+                    <p className="text-bg-400">No traffic matches the current filters</p>
+                    <p className="text-xs text-bg-300 mt-1">Try clearing or adjusting the filters</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-bg-400">No traffic data available</p>
+                    <p className="text-xs text-bg-300 mt-1">Traffic will appear here when requests are captured</p>
+                  </>
+                )}
               </div>
             )}
             {events.map((e: TrafficEvent) => (

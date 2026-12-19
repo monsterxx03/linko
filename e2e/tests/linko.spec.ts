@@ -116,7 +116,7 @@ test.describe('Linko E2E', () => {
 
     // Check MITM traffic updates live
     await expect(page.getByText('Captured: 1')).toBeVisible();
-    await expect(page.getByText('api.anthropic.com')).toBeVisible();
+    await expect(page.getByTitle('api.anthropic.com')).toBeVisible();
     await expect(page.getByText('/v1/messages')).toBeVisible();
 
     const anthropicResp = await triggerAnthropic;
@@ -146,6 +146,22 @@ test.describe('Linko E2E', () => {
     await searchInput.fill('openai');
     await expect(page.getByText('/v1/messages')).toBeHidden();
     await page.getByTitle('Clear search').click();
+    await expect(page.getByText('/v1/messages')).toBeVisible();
+
+    // Verify status class, method and domain filters
+    await page.getByRole('button', { name: 'No response' }).click();
+    await expect(page.getByText('/v1/messages')).toBeHidden();
+    await expect(page.getByText('No traffic matches the current filters')).toBeVisible();
+    await page.getByRole('button', { name: '2xx' }).click();
+    await expect(page.getByText('/v1/messages')).toBeVisible();
+    await page.getByRole('button', { name: 'Clear Filters' }).click();
+    await expect(page.getByRole('button', { name: 'No response' })).toHaveAttribute('aria-pressed', 'false');
+
+    await page.getByLabel('Filter by method').selectOption('POST');
+    await expect(page.getByText('/v1/messages')).toBeVisible();
+    await page.getByLabel('Filter by domain').selectOption('api.anthropic.com');
+    await expect(page.getByText('/v1/messages')).toBeVisible();
+    await page.getByRole('button', { name: 'Clear Filters' }).click();
     await expect(page.getByText('/v1/messages')).toBeVisible();
 
     // 2. Switch to LLM tab and inspect streamed Anthropic conversation
@@ -205,8 +221,8 @@ test.describe('Linko E2E', () => {
     // Check MITM tab now shows 3 captured events including Gemini
     await page.getByRole('button', { name: 'MITM' }).click();
     await expect(page.getByText('Captured: 3')).toBeVisible();
-    await expect(page.getByText('api.openai.com')).toBeVisible();
-    await expect(page.getByText('generativelanguage.googleapis.com')).toBeVisible();
+    await expect(page.getByTitle('api.openai.com')).toBeVisible();
+    await expect(page.getByTitle('generativelanguage.googleapis.com')).toBeVisible();
 
     // 5. Verify Clear works on both MITM and LLM tabs
     await page.getByRole('button', { name: 'Clear Traffic' }).click();

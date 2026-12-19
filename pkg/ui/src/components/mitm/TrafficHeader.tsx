@@ -4,6 +4,7 @@ export interface TrafficHeaderProps {
   isConnected: boolean;
   error: string | null;
   eventCount: number;
+  totalCount?: number;
   bodyExpanded: boolean;
   onToggleBodies: () => void;
   onClear: () => void;
@@ -14,6 +15,7 @@ export function TrafficHeader({
   isConnected,
   error,
   eventCount,
+  totalCount,
   bodyExpanded,
   onToggleBodies,
   onClear,
@@ -38,7 +40,15 @@ export function TrafficHeader({
           <div className="h-5 w-px bg-bg-200" />
           <div className="flex items-center gap-2">
             <span className="text-sm text-bg-600">
-              Captured: <span className="font-semibold text-bg-800">{eventCount}</span>
+              {totalCount !== undefined && totalCount !== eventCount ? (
+                <>
+                  Showing: <span className="font-semibold text-bg-800">{eventCount}</span> / {totalCount}
+                </>
+              ) : (
+                <>
+                  Captured: <span className="font-semibold text-bg-800">{eventCount}</span>
+                </>
+              )}
             </span>
           </div>
         </div>
