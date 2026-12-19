@@ -1,7 +1,18 @@
-import { memo, useCallback, useRef, useEffect, useState } from 'react';
+import { memo, useCallback, useRef, useEffect, useState, useMemo } from 'react';
 import { MessageBubble } from '../components/MessageBubble';
 import { useLLMConversation } from '../hooks/useLLMConversation';
-import { Conversation } from '../contexts/SSEContext';
+import { Conversation, TrafficEvent, useSSEContext } from '../contexts/SSEContext';
+
+export interface ConversationJumpTarget {
+  conversationId: string;
+  messageId?: string;
+  nonce: number;
+}
+
+export interface ConversationsProps {
+  jumpTarget?: ConversationJumpTarget | null;
+  onJumpToTraffic?: (requestId: string) => void;
+}
 
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
@@ -177,16 +188,26 @@ const ConversationList = memo(function ConversationList({
 });
 
 const ConversationView = memo(function ConversationView({
-  conversation
+  conversation,
+  trafficRequestIds,
+  onJumpToTraffic,
+  jumpMessageTarget,
 }: {
   conversation: Conversation | undefined;
+  trafficRequestIds: Set<string>;
+  onJumpToTraffic?: (requestId: string) => void;
+  jumpMessageTarget?: { messageId: string; nonce: number } | null;
 }) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const prevConvIdRef = useRef<string>('');
   const prevLastMessageRef = useRef<string>('');
   const isAtBottomRef = useRef(true);
+  const skipResetScrollRef = useRef(false);
+  const lastJumpNonceRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const [showNewMessageHint, setShowNewMessageHint] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   // 记录滚动位置
   const handleScroll = useCallback(() => {
@@ -199,6 +220,42 @@ const ConversationView = memo(function ConversationView({
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 跳转到指定消息并高亮
+  useEffect(() => {
+    if (!jumpMessageTarget || !conversation) return;
+    if (lastJumpNonceRef.current === jumpMessageTarget.nonce) return;
+    const { messageId } = jumpMessageTarget;
+    if (!conversation.messages.some((m) => m.id === messageId)) return;
+
+    lastJumpNonceRef.current = jumpMessageTarget.nonce;
+    skipResetScrollRef.current = true;
+    setHighlightedMsgId(messageId);
+    setShowNewMessageHint(false);
+
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    const frame = requestAnimationFrame(() => {
+      const el = document.getElementById(`llm-msg-${messageId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMsgId((prev) => (prev === messageId ? null : prev));
+    }, 2000);
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+  }, [jumpMessageTarget, conversation]);
+
   // 切换 conversation 时恢复滚动位置
   useEffect(() => {
     const currentConvId = conversation?.id || '';
@@ -206,7 +263,9 @@ const ConversationView = memo(function ConversationView({
       prevConvIdRef.current = currentConvId;
       prevLastMessageRef.current = '';
       setShowNewMessageHint(false);
-      if (messagesRef.current) {
+      if (skipResetScrollRef.current) {
+        skipResetScrollRef.current = false;
+      } else if (messagesRef.current) {
         messagesRef.current.scrollTop = 0;
       }
     }
@@ -291,23 +350,34 @@ const ConversationView = memo(function ConversationView({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto p-6 space-y-4"
       >
-        {conversation.messages.map((msg) => (
-          <MessageBubble
-            key={msg.id}
-            id={msg.id}
-            role={msg.role as 'user' | 'assistant' | 'system' | 'tool'}
-            content={msg.content}
-            tokens={msg.tokens}
-            tool_calls={msg.tool_calls}
-            streaming_tool_calls={msg.streaming_tool_calls}
-            tool_results={msg.tool_results}
-            timestamp={msg.timestamp}
-            isStreaming={msg.is_streaming}
-            system_prompts={msg.system_prompts}
-            tools={msg.tools}
-            thinking={msg.thinking}
-          />
-        ))}
+        {conversation.messages.map((msg) => {
+          const matchedRequestId =
+            msg.request_id && trafficRequestIds.has(msg.request_id)
+              ? msg.request_id
+              : trafficRequestIds.has(msg.id)
+                ? msg.id
+                : undefined;
+          return (
+            <MessageBubble
+              key={msg.id}
+              id={msg.id}
+              role={msg.role as 'user' | 'assistant' | 'system' | 'tool'}
+              content={msg.content}
+              tokens={msg.tokens}
+              tool_calls={msg.tool_calls}
+              streaming_tool_calls={msg.streaming_tool_calls}
+              tool_results={msg.tool_results}
+              timestamp={msg.timestamp}
+              isStreaming={msg.is_streaming}
+              system_prompts={msg.system_prompts}
+              tools={msg.tools}
+              thinking={msg.thinking}
+              requestId={matchedRequestId}
+              onViewRawRequest={matchedRequestId ? onJumpToTraffic : undefined}
+              highlighted={highlightedMsgId === msg.id}
+            />
+          );
+        })}
       </div>
 
       {/* 新消息提示气泡 */}
@@ -326,7 +396,7 @@ const ConversationView = memo(function ConversationView({
   );
 });
 
-export default function Conversations() {
+export default function Conversations({ jumpTarget, onJumpToTraffic }: ConversationsProps) {
   const {
     conversations,
     currentConversationId,
@@ -337,10 +407,38 @@ export default function Conversations() {
     clear,
     reconnect,
   } = useLLMConversation();
+  const { trafficAllEvents$ } = useSSEContext();
+  const [trafficEvents, setTrafficEvents] = useState<TrafficEvent[]>([]);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
+  useEffect(() => {
+    return trafficAllEvents$.subscribe((all) => {
+      setTrafficEvents(all);
+    });
+  }, [trafficAllEvents$]);
+
+  const trafficRequestIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const e of trafficEvents) {
+      if (e.request_id) ids.add(e.request_id);
+      if (e.id) ids.add(e.id);
+    }
+    return ids;
+  }, [trafficEvents]);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    setCurrentConversationId(jumpTarget.conversationId);
+  }, [jumpTarget, setCurrentConversationId]);
+
   const currentConversation = conversations.find((c: Conversation) => c.id === currentConversationId);
+  const jumpMessageTarget = useMemo(() => {
+    if (!jumpTarget?.messageId || jumpTarget.conversationId !== currentConversationId) {
+      return null;
+    }
+    return { messageId: jumpTarget.messageId, nonce: jumpTarget.nonce };
+  }, [jumpTarget, currentConversationId]);
 
   const handleSelect = useCallback((id: string) => setCurrentConversationId(id), [setCurrentConversationId]);
 
@@ -397,6 +495,9 @@ export default function Conversations() {
         <div className="flex-1 min-h-0 flex flex-col">
           <ConversationView
             conversation={currentConversation}
+            trafficRequestIds={trafficRequestIds}
+            onJumpToTraffic={onJumpToTraffic}
+            jumpMessageTarget={jumpMessageTarget}
           />
         </div>
       </div>

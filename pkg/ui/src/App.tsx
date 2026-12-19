@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, type ChangeEvent } from 'react';
-import MitmTraffic from './pages/MitmTraffic';
-import Conversations from './pages/Conversations';
+import MitmTraffic, { type TrafficJumpTarget } from './pages/MitmTraffic';
+import Conversations, { type ConversationJumpTarget } from './pages/Conversations';
 import { SSEProvider, useSSEContext } from './contexts/SSEContext';
 import { PlaybackBar } from './components/PlaybackBar';
 import {
@@ -45,6 +45,9 @@ function AppContent() {
   const [recordBusy, setRecordBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const jumpNonceRef = useRef(0);
+  const [trafficJumpTarget, setTrafficJumpTarget] = useState<TrafficJumpTarget | null>(null);
+  const [conversationJumpTarget, setConversationJumpTarget] = useState<ConversationJumpTarget | null>(null);
 
   // 从 URL hash 同步状态
   useEffect(() => {
@@ -117,10 +120,28 @@ function AppContent() {
     [startPlayback],
   );
 
-  const switchTab = (tab: Tab) => {
+  const switchTab = useCallback((tab: Tab) => {
     setActiveTab(tab);
     window.location.hash = tab;
-  };
+  }, []);
+
+  const handleJumpToTraffic = useCallback(
+    (requestId: string) => {
+      jumpNonceRef.current += 1;
+      setTrafficJumpTarget({ requestId, nonce: jumpNonceRef.current });
+      switchTab('mitm');
+    },
+    [switchTab],
+  );
+
+  const handleJumpToConversation = useCallback(
+    (conversationId: string, messageId?: string) => {
+      jumpNonceRef.current += 1;
+      setConversationJumpTarget({ conversationId, messageId, nonce: jumpNonceRef.current });
+      switchTab('conversations');
+    },
+    [switchTab],
+  );
 
   const isCurrentConnected = activeTab === 'mitm' ? isTrafficConnected : isLLMConnected;
 
@@ -264,7 +285,10 @@ function AppContent() {
               activeTab === 'mitm' ? '' : 'invisible pointer-events-none'
             }`}
           >
-            <MitmTraffic />
+            <MitmTraffic
+              jumpTarget={trafficJumpTarget}
+              onJumpToConversation={handleJumpToConversation}
+            />
           </div>
           <div
             aria-hidden={activeTab !== 'conversations'}
@@ -272,7 +296,10 @@ function AppContent() {
               activeTab === 'conversations' ? '' : 'invisible pointer-events-none'
             }`}
           >
-            <Conversations />
+            <Conversations
+              jumpTarget={conversationJumpTarget}
+              onJumpToTraffic={handleJumpToTraffic}
+            />
           </div>
         </div>
       </main>

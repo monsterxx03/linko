@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import ReactJson from 'react-json-view';
 import { TrafficEvent } from '../../contexts/SSEContext';
 import { Badge, getMethodColor, getStatusColor } from './shared/Badge';
@@ -88,22 +88,51 @@ function JsonBody({ body, contentType }: JsonBodyProps) {
   );
 }
 
+export interface ConversationLink {
+  conversationId: string;
+  messageId: string;
+}
+
 export interface TrafficItemProps {
   event: TrafficEvent;
   bodyExpanded: boolean;
   bodyToggleVer: number;
+  conversationLink?: ConversationLink;
+  onJumpToConversation?: (conversationId: string, messageId: string) => void;
+  expandNonce?: number;
+  highlighted?: boolean;
 }
 
-export function TrafficItem({ event, bodyExpanded, bodyToggleVer }: TrafficItemProps) {
+export function TrafficItem({
+  event,
+  bodyExpanded,
+  bodyToggleVer,
+  conversationLink,
+  onJumpToConversation,
+  expandNonce,
+  highlighted = false,
+}: TrafficItemProps) {
   const [expanded, setExpanded] = useState(false);
   const { request, response } = event;
   const hasReq = request !== undefined;
   const hasResp = response !== undefined;
   const complete = hasReq && hasResp;
 
+  useEffect(() => {
+    if (expandNonce) {
+      setExpanded(true);
+    }
+  }, [expandNonce]);
+
   const toggleExpanded = useCallback(() => {
     setExpanded(prev => !prev);
   }, []);
+
+  const handleJumpToConversation = useCallback(() => {
+    if (conversationLink && onJumpToConversation) {
+      onJumpToConversation(conversationLink.conversationId, conversationLink.messageId);
+    }
+  }, [conversationLink, onJumpToConversation]);
 
   const leftInfo = useMemo(() => {
     if (complete && hasReq && hasResp) {
@@ -142,7 +171,11 @@ export function TrafficItem({ event, bodyExpanded, bodyToggleVer }: TrafficItemP
   return (
     <div
       id={`traffic-${event.id}`}
-      className="bg-white rounded-xl border border-bg-200 p-4 mb-3 shadow-sm hover:shadow-md transition-shadow duration-200"
+      className={`bg-white rounded-xl border p-4 mb-3 shadow-sm hover:shadow-md transition-all duration-200 ${
+        highlighted
+          ? 'border-indigo-400 ring-2 ring-indigo-300 bg-indigo-50/30'
+          : 'border-bg-200'
+      }`}
     >
       <div className="flex items-center justify-between mb-2">
         <div className="flex items-center gap-3 min-w-0">
@@ -152,6 +185,19 @@ export function TrafficItem({ event, bodyExpanded, bodyToggleVer }: TrafficItemP
           {leftInfo}
         </div>
         <div className="flex items-center gap-3 flex-shrink-0">
+          {conversationLink && onJumpToConversation && (
+            <button
+              type="button"
+              onClick={handleJumpToConversation}
+              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded-md transition-colors shrink-0"
+              title="View in LLM conversation"
+            >
+              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+              </svg>
+              <span>Conversation</span>
+            </button>
+          )}
           <span className="text-xs text-bg-400 font-mono" title={event.request_id || event.id}>
             {event.request_id ? event.request_id.slice(-8) : event.id.slice(0, 8)}
           </span>

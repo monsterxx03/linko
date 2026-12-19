@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useCallback } from 'react';
 import { isEmptyContent, formatTime } from './utils';
 import { ToolCallPanel } from './ToolCallPanel';
 import { ToolResultItem } from './ToolResultItem';
@@ -39,6 +39,9 @@ export interface MessageBubbleProps {
   }>;
   thinking?: string;
   id?: string;
+  requestId?: string;
+  onViewRawRequest?: (requestId: string) => void;
+  highlighted?: boolean;
 }
 
 const ROLE_CONFIG = {
@@ -100,9 +103,18 @@ export const MessageBubble = memo(function MessageBubble({
   tools,
   thinking,
   id,
+  requestId,
+  onViewRawRequest,
+  highlighted = false,
 }: MessageBubbleProps) {
   const isUser = role === 'user';
   const isAssistant = role === 'assistant';
+
+  const handleViewRaw = useCallback(() => {
+    if (requestId && onViewRawRequest) {
+      onViewRawRequest(requestId);
+    }
+  }, [requestId, onViewRawRequest]);
 
   const config = ROLE_CONFIG[role] ?? ROLE_CONFIG.assistant;
   const roleIcon = ROLE_ICONS[role] ?? ROLE_ICONS.assistant;
@@ -141,7 +153,14 @@ export const MessageBubble = memo(function MessageBubble({
   };
 
   return (
-    <div className="flex gap-3">
+    <div
+      id={id ? `llm-msg-${id}` : undefined}
+      className={`flex gap-3 rounded-xl transition-all duration-300 ${
+        highlighted
+          ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-white bg-indigo-50/30'
+          : ''
+      }`}
+    >
       <div className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center ${config.colors.replace('border', 'bg')}`}>
         {roleIcon}
       </div>
@@ -160,6 +179,19 @@ export const MessageBubble = memo(function MessageBubble({
             <span className="text-xs text-slate-400">
               {formatTime(timestamp)}
             </span>
+          )}
+          {requestId && onViewRawRequest && (
+            <button
+              type="button"
+              onClick={handleViewRaw}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-indigo-700 bg-slate-100 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-200 px-1.5 py-0.5 rounded transition-colors"
+              title="View raw HTTP request"
+            >
+              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+              </svg>
+              <span>Raw request</span>
+            </button>
           )}
           {isStreaming && (
             <span className="flex items-center gap-1 text-xs text-emerald-600">

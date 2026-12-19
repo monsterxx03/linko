@@ -74,6 +74,7 @@ export interface LLMMessageEvent {
   id: string;
   timestamp: string;
   conversation_id: string;
+  request_id?: string;
   message: LLMMessage;
   token_count?: number;
   total_tokens?: number;
@@ -305,6 +306,7 @@ export interface Conversation {
 
 export interface Message {
   id: string;
+  request_id?: string;
   role: MessageRole;
   content: string[];
   tool_calls?: ToolCall[];
@@ -398,6 +400,9 @@ class LLMConversationStore {
     if (messageIndex >= 0) {
       const msg = conv.messages[messageIndex];
       msg.role = incoming.role;
+      if (event.request_id) {
+        msg.request_id = event.request_id;
+      }
 
       // 仅在有非空内容时更新，避免覆盖流式阶段累积的文本
       if (newContent.some((c) => c.trim() !== "")) {
@@ -423,6 +428,7 @@ class LLMConversationStore {
     } else {
       conv.messages.push({
         id: event.id,
+        request_id: event.request_id,
         role: incoming.role,
         content: newContent,
         tool_calls: incoming.tool_calls,
@@ -453,6 +459,7 @@ class LLMConversationStore {
     if (!msg) {
       msg = {
         id: event.id,
+        request_id: event.id,
         role: "assistant",
         content: [""],
         thinking: "",

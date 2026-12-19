@@ -222,6 +222,7 @@ func (l *LLMInspector) processCompleteRequest(httpMsg *HTTPMessage, requestID st
 		ID:             generateEventID(),
 		Timestamp:      time.Now(),
 		ConversationID: reqInfo.ConversationID,
+		RequestID:      requestID,
 		Message:        lastMsg,
 	}
 
@@ -363,6 +364,7 @@ func (l *LLMInspector) processSSEStream(httpMsg *HTTPMessage, hostname string, r
 				ID:             requestID,
 				Timestamp:      time.Now(),
 				ConversationID: conversationID,
+				RequestID:      requestID,
 				Message: llm.LLMMessage{
 					Role:      "assistant",
 					Content:   []string{contentBuf.String()},
@@ -504,6 +506,7 @@ func (l *LLMInspector) processCompleteResponse(httpMsg *HTTPMessage, hostname st
 		ID:             generateEventID(),
 		Timestamp:      time.Now(),
 		ConversationID: conversationID,
+		RequestID:      requestID,
 		Message:        msg,
 		TokenCount:     resp.Usage.OutputTokens,
 		TotalTokens:    resp.Usage.TotalTokens(),
@@ -548,6 +551,7 @@ func (l *LLMInspector) publishLLMError(conversationID, requestID string, apiErro
 		ID:             generateEventID(),
 		Timestamp:      time.Now(),
 		ConversationID: conversationID,
+		RequestID:      requestID,
 		Message: llm.LLMMessage{
 			Role:    "assistant",
 			Content: []string{fmt.Sprintf("[Error: %s] %s", apiError.Type, apiError.Message)},

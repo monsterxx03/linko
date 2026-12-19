@@ -1051,6 +1051,96 @@ func TestLLMInspector_AntigravitySkipsNoiseRequests(t *testing.T) {
 	assertLLMStateCleared(t, inspector, requestID)
 }
 
+func TestLLMInspector_PropagatesRequestID(t *testing.T) {
+	logger := slog.Default()
+	eventBus := NewEventBus(logger, 50)
+	inspector := NewLLMInspector(logger, eventBus, "")
+
+	sub := eventBus.Subscribe()
+	defer eventBus.Unsubscribe(sub)
+
+	drainMsgRequestIDs := func() []string {
+		var ids []string
+		for {
+			select {
+			case pe := <-sub.Channel:
+				if pe.Err != nil {
+					t.Fatalf("serialization error: %v", pe.Err)
+				}
+				var event TrafficEvent
+				if err := json.Unmarshal(pe.Data, &event); err != nil {
+					t.Fatalf("bad payload: %v", err)
+				}
+				if event.Direction != "llm_message" {
+					continue
+				}
+				extraBytes, err := json.Marshal(event.Extra)
+				if err != nil {
+					t.Fatalf("marshal extra: %v", err)
+				}
+				var msgEvent llm.LLMMessageEvent
+				if err := json.Unmarshal(extraBytes, &msgEvent); err != nil {
+					t.Fatalf("unmarshal LLMMessageEvent: %v", err)
+				}
+				ids = append(ids, msgEvent.RequestID)
+			default:
+				return ids
+			}
+		}
+	}
+
+	assertAllEqual := func(label string, got []string, want string) {
+		t.Helper()
+		if len(got) == 0 {
+			t.Fatalf("%s: expected at least 1 llm_message event", label)
+		}
+		for i, id := range got {
+			if id != want {
+				t.Errorf("%s: message[%d].RequestID = %q, want %q", label, i, id, want)
+			}
+		}
+	}
+
+	// 1. Streaming Anthropic request + response
+	const streamReqID = "conn-rid-1"
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", "conn-rid", streamReqID); err != nil {
+		t.Fatalf("stream request failed: %v", err)
+	}
+	streamResp := sseResponseHeaders +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(streamResp), "api.anthropic.com", "conn-rid", streamReqID); err != nil {
+		t.Fatalf("stream response failed: %v", err)
+	}
+	assertAllEqual("stream", drainMsgRequestIDs(), streamReqID)
+
+	// 2. Non-streaming OpenAI request + response
+	const nonStreamReqID = "conn-rid2-1"
+	openaiBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"ping"}]}`
+	openaiReq := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: api.openai.com\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(openaiBody), openaiBody)
+	if _, err := inspector.Inspect(DirectionClientToServer, []byte(openaiReq), "api.openai.com", "conn-rid2", nonStreamReqID); err != nil {
+		t.Fatalf("non-stream request failed: %v", err)
+	}
+	openaiRespBody := `{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`
+	openaiResp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(openaiRespBody), openaiRespBody)
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(openaiResp), "api.openai.com", "conn-rid2", nonStreamReqID); err != nil {
+		t.Fatalf("non-stream response failed: %v", err)
+	}
+	assertAllEqual("non-stream", drainMsgRequestIDs(), nonStreamReqID)
+
+	// 3. API error response
+	const errReqID = "conn-rid3-1"
+	if _, err := inspector.Inspect(DirectionClientToServer, newAnthropicRequest(anthropicTestBody), "api.anthropic.com", "conn-rid3", errReqID); err != nil {
+		t.Fatalf("error request failed: %v", err)
+	}
+	errBody := `{"type":"error","error":{"type":"rate_limit_error","message":"too many requests"}}`
+	errResp := fmt.Sprintf("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(errBody), errBody)
+	if _, err := inspector.Inspect(DirectionServerToClient, []byte(errResp), "api.anthropic.com", "conn-rid3", errReqID); err != nil {
+		t.Fatalf("error response failed: %v", err)
+	}
+	assertAllEqual("error", drainMsgRequestIDs(), errReqID)
+}
+
 func countLLMEvents(t *testing.T, sub *Subscriber) int {
 	t.Helper()
 	count := 0

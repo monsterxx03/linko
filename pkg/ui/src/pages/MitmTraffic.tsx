@@ -1,11 +1,23 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { useTraffic } from '../hooks/useTraffic';
-import { TrafficEvent } from '../contexts/SSEContext';
+import { useSSEContext, TrafficEvent, Conversation } from '../contexts/SSEContext';
 import { TrafficHeader, TrafficControls, TrafficItem } from '../components/mitm';
+import type { ConversationLink } from '../components/mitm/TrafficItem';
 
-function MitmTraffic() {
+export interface TrafficJumpTarget {
+  requestId: string;
+  nonce: number;
+}
+
+export interface MitmTrafficProps {
+  jumpTarget?: TrafficJumpTarget | null;
+  onJumpToConversation?: (conversationId: string, messageId: string) => void;
+}
+
+function MitmTraffic({ jumpTarget, onJumpToConversation }: MitmTrafficProps) {
   const {
     events,
+    allEvents,
     totalCount,
     isConnected,
     isPlayback,
@@ -25,9 +37,69 @@ function MitmTraffic() {
     clear,
     reconnect,
   } = useTraffic();
+  const { llmConversations$ } = useSSEContext();
+  const [conversations, setConversations] = useState<Conversation[]>([]);
   const [bodyToggleVer, setBodyToggleVer] = useState(0);
   const [bodyExpanded, setBodyExpanded] = useState(true);
+  const [expandSignal, setExpandSignal] = useState<{ id: string; nonce: number } | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return llmConversations$.subscribe((all) => {
+      setConversations(all);
+    });
+  }, [llmConversations$]);
+
+  const conversationByRequestId = useMemo(() => {
+    const map = new Map<string, ConversationLink>();
+    for (const conv of conversations) {
+      for (const msg of conv.messages) {
+        const reqKey = msg.request_id || msg.id;
+        if (reqKey && !map.has(reqKey)) {
+          map.set(reqKey, { conversationId: conv.id, messageId: msg.id });
+        }
+      }
+    }
+    return map;
+  }, [conversations]);
+
+  useEffect(() => {
+    if (!jumpTarget) return;
+    const match = allEvents.find(
+      (e) => e.request_id === jumpTarget.requestId || e.id === jumpTarget.requestId
+    );
+    if (!match) return;
+
+    const isVisible = events.some((e) => e.id === match.id);
+    if (!isVisible && hasActiveFilters) {
+      clearFilters();
+    }
+
+    setExpandSignal({ id: match.id, nonce: jumpTarget.nonce });
+    setHighlightedId(match.id);
+    setPendingScrollId(match.id);
+
+    const timer = window.setTimeout(() => {
+      setHighlightedId((prev) => (prev === match.id ? null : prev));
+    }, 2000);
+    return () => window.clearTimeout(timer);
+    // Intentionally react only when a new jumpTarget arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpTarget]);
+
+  useEffect(() => {
+    if (!pendingScrollId) return;
+    if (!events.some((e) => e.id === pendingScrollId)) return;
+
+    const frame = requestAnimationFrame(() => {
+      const el = document.getElementById(`traffic-${pendingScrollId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setPendingScrollId(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pendingScrollId, events]);
 
   const handleSearchChange = useCallback((value: string) => {
     setSearch(value);
@@ -119,9 +191,23 @@ function MitmTraffic() {
                 )}
               </div>
             )}
-            {events.map((e: TrafficEvent) => (
-              <TrafficItem key={e.id} event={e} bodyExpanded={bodyExpanded} bodyToggleVer={bodyToggleVer} />
-            ))}
+            {events.map((e: TrafficEvent) => {
+              const link =
+                (e.request_id ? conversationByRequestId.get(e.request_id) : undefined) ??
+                conversationByRequestId.get(e.id);
+              return (
+                <TrafficItem
+                  key={e.id}
+                  event={e}
+                  bodyExpanded={bodyExpanded}
+                  bodyToggleVer={bodyToggleVer}
+                  conversationLink={link}
+                  onJumpToConversation={onJumpToConversation}
+                  expandNonce={expandSignal?.id === e.id ? expandSignal.nonce : undefined}
+                  highlighted={highlightedId === e.id}
+                />
+              );
+            })}
           </div>
         </div>
       </div>

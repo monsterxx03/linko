@@ -85,6 +85,7 @@ type LLMMessageEvent struct {
 	ID             string     `json:"id"`
 	Timestamp      time.Time  `json:"timestamp"`
 	ConversationID string     `json:"conversation_id"`
+	RequestID      string     `json:"request_id,omitempty"` // associated HTTP traffic request_id
 	Message        LLMMessage `json:"message"`
 	TokenCount     int        `json:"token_count,omitempty"`  // token count for this message
 	TotalTokens    int        `json:"total_tokens,omitempty"` // total tokens in conversation

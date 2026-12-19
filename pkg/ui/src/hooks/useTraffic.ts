@@ -22,6 +22,7 @@ export function getStatusClass(event: TrafficEvent): StatusClass {
 
 export interface UseTrafficReturn {
   events: TrafficEvent[];
+  allEvents: TrafficEvent[];
   totalCount: number;
   isConnected: boolean;
   isPlayback: boolean;
@@ -124,6 +125,7 @@ export function useTraffic(): UseTrafficReturn {
 
   return {
     events,
+    allEvents: storedEvents,
     totalCount: storedEvents.length,
     isConnected: isTrafficConnected,
     isPlayback: playback.active,

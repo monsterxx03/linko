@@ -224,6 +224,25 @@ test.describe('Linko E2E', () => {
     await expect(page.getByTitle('api.openai.com')).toBeVisible();
     await expect(page.getByTitle('generativelanguage.googleapis.com')).toBeVisible();
 
+    // 4b. Verify bidirectional jump between LLM conversations and raw MITM requests
+    // Jump from non-streaming OpenAI traffic row -> LLM conversation
+    const openaiTrafficCard = page.locator('[id^="traffic-"]').filter({ hasText: 'api.openai.com' });
+    await openaiTrafficCard.getByRole('button', { name: 'Conversation' }).click();
+    await expect(page.getByText('ping openai')).toBeVisible();
+    await expect(page.getByText('OpenAI mock reply').last()).toBeVisible();
+
+    // Filter out OpenAI on the MITM tab, then jump back from the OpenAI message
+    await page.getByRole('button', { name: 'MITM' }).click();
+    await page.getByLabel('Filter by domain').selectOption('api.anthropic.com');
+    await expect(openaiTrafficCard).toBeHidden();
+
+    await page.getByRole('button', { name: 'LLM' }).click();
+    await page.getByRole('button', { name: 'Raw request' }).last().click();
+    // Should switch to MITM tab, clear conflicting filter, and expand the OpenAI request
+    await expect(openaiTrafficCard).toBeVisible();
+    await expect(openaiTrafficCard.getByText('Request Headers')).toBeVisible();
+    await expect(page.getByLabel('Filter by domain')).toHaveValue('');
+
     // 5. Verify Clear works on both MITM and LLM tabs
     await page.getByRole('button', { name: 'Clear Traffic' }).click();
     await expect(page.getByText('Captured: 0')).toBeVisible();
