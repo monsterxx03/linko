@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/monsterxx03/linko/pkg/admin"
 	"github.com/monsterxx03/linko/pkg/config"
@@ -19,11 +20,13 @@ type ServerConfig struct {
 	DNSSplitter    *dns.DNSSplitter
 	DNSCache       *dns.DNSCache
 	RedirectOption proxy.RedirectOption
-	SkipCN         bool   // 是否跳过中国IP分流
-	ForceMITM      bool   // 强制启用 MITM（用于 mitm 命令）
-	EnableDNS      bool   // 是否启用 DNS 服务器
-	RecordPath     string // 可选：启动时直接录制到的文件路径
-	RecordRaw      bool   // 可选：录制时保留敏感请求头原文
+	SkipCN         bool          // 是否跳过中国IP分流
+	ForceMITM      bool          // 强制启用 MITM（用于 mitm 命令）
+	EnableDNS      bool          // 是否启用 DNS 服务器
+	RecordPath     string        // 可选：启动时直接录制到的文件路径
+	RecordRaw      bool          // 可选：录制时保留敏感请求头原文
+	StopAfter      time.Duration // >0 时，就绪后自动运行这么久再退出（capture 用）
+	OnReady        func()        // 服务就绪（监听与防火墙规则就位）后调用一次
 }
 
 // RunServer 通用服务器启动函数
@@ -153,8 +156,19 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 		}
 	}
 
-	// 等待退出信号
-	<-sigChan
+	// 等待退出信号（或 capture 的定时窗口结束）
+	if sc.OnReady != nil {
+		sc.OnReady()
+	}
+	if sc.StopAfter > 0 {
+		select {
+		case <-sigChan:
+		case <-time.After(sc.StopAfter):
+			slog.Info("capture window elapsed, shutting down")
+		}
+	} else {
+		<-sigChan
+	}
 
 	slog.Info("shutting down server...")
 	return nil
