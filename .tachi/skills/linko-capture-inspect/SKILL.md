@@ -81,6 +81,7 @@ linko inspect <file.linko.jsonl> [mode] [filters] [--json] [--max-body N]
 ### 输出模式（互斥，最多选一个）
 
 - 默认：一行一个请求的紧凑列表（OFFSET、METHOD、TARGET、STATUS、LATENCY、SIZE、ID）。
+- `--web`：启动纯只读本地网页界面查看录制内容（不启代理、不需要 sudo，默认 `127.0.0.1:9810` 冲突自动换端口，支持 `--addr` 和 `--no-open`）。
 - `--event <id>`：单条请求的完整请求/响应 headers 和 body（ID 取自列表最后一列）。
 - `--conversations`：列出 LLM 会话（ID、模型、状态、消息数、token、时间跨度）。
 - `--conversation <id>`：还原一个会话的全部消息（角色、正文、thinking、工具调用、工具结果）。

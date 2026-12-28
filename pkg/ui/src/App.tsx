@@ -27,6 +27,9 @@ function AppContent() {
   const {
     isTrafficConnected,
     isLLMConnected,
+    serverMode,
+    offlineMode,
+    offlineError,
     playback,
     startPlayback,
     togglePlayback,
@@ -58,14 +61,15 @@ function AppContent() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  // Fetch initial recording status once
+  // Fetch initial recording status once in live mode only
   useEffect(() => {
+    if (serverMode !== 'live') return;
     fetchRecordStatus()
       .then(setRecordStatus)
       .catch(() => {
         // Ignore if running in static/non-recording environment
       });
-  }, []);
+  }, [serverMode]);
 
   // Poll recording progress only while actively recording
   useEffect(() => {
@@ -111,13 +115,13 @@ function AppContent() {
       setActionError(null);
       try {
         const text = await file.text();
-        const parsed = parseRecordingJSONL(text);
-        startPlayback(parsed, file.name);
+        const parsed = parseRecordingJSONL(text, { allowEmpty: offlineMode });
+        startPlayback(parsed, file.name, { instant: offlineMode });
       } catch (err) {
         setActionError(err instanceof Error ? err.message : 'Invalid recording file');
       }
     },
-    [startPlayback],
+    [startPlayback, offlineMode],
   );
 
   const switchTab = useCallback((tab: Tab) => {
@@ -193,7 +197,7 @@ function AppContent() {
               </ul>
               <span className="w-px h-6 bg-bg-200" />
               <div className="flex items-center gap-2">
-                {!playback.active && (
+                {!offlineMode && !playback.active && (
                   <button
                     type="button"
                     disabled={recordBusy}
@@ -237,15 +241,23 @@ function AppContent() {
               <div className="flex items-center gap-2 text-sm text-bg-600">
                 <div
                   className={`w-2 h-2 rounded-full ${
-                    playback.active
-                      ? 'bg-amber-500'
-                      : isCurrentConnected
-                        ? 'bg-emerald-500'
-                        : 'bg-amber-400 animate-pulse'
+                    offlineMode
+                      ? 'bg-sky-500'
+                      : playback.active
+                        ? 'bg-amber-500'
+                        : isCurrentConnected
+                          ? 'bg-emerald-500'
+                          : 'bg-amber-400 animate-pulse'
                   }`}
                 />
                 <span>
-                  {playback.active ? 'Playback' : isCurrentConnected ? 'Connected' : 'Connecting...'}
+                  {offlineMode
+                    ? 'Offline'
+                    : playback.active
+                      ? 'Playback'
+                      : isCurrentConnected
+                        ? 'Connected'
+                        : 'Connecting...'}
                 </span>
               </div>
             </div>
@@ -255,22 +267,25 @@ function AppContent() {
 
       <PlaybackBar
         playback={playback}
+        offlineMode={offlineMode}
         onTogglePlay={togglePlayback}
         onSeek={seekPlayback}
         onSpeedChange={setPlaybackSpeed}
         onExit={exitPlayback}
       />
 
-      {actionError && (
+      {(actionError || offlineError) && (
         <div className="bg-red-50 border-b border-red-200 px-6 py-2 flex items-center justify-between text-xs text-red-700 flex-shrink-0">
-          <span>{actionError}</span>
-          <button
-            type="button"
-            onClick={() => setActionError(null)}
-            className="text-red-500 hover:text-red-700 font-medium"
-          >
-            Dismiss
-          </button>
+          <span>{actionError || offlineError}</span>
+          {actionError && (
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-red-500 hover:text-red-700 font-medium"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 

@@ -32,7 +32,16 @@ export interface RecordStatus {
   has_file: boolean;
 }
 
-export function parseRecordingJSONL(text: string): ParsedRecording {
+export interface InspectInfo {
+  offline: boolean;
+  filename: string;
+  path?: string;
+}
+
+export function parseRecordingJSONL(
+  text: string,
+  options?: { allowEmpty?: boolean },
+): ParsedRecording {
   const lines = text.split(/\r?\n/);
   let meta: RecordingMeta | null = null;
   const events: RecordedEvent[] = [];
@@ -66,7 +75,7 @@ export function parseRecordingJSONL(text: string): ParsedRecording {
     }
   }
 
-  if (events.length === 0) {
+  if (events.length === 0 && !options?.allowEmpty) {
     throw new Error("No valid recorded events found in file");
   }
 
@@ -83,6 +92,27 @@ export function formatPlaybackTime(ms: number): string {
   const seconds = totalSeconds % 60;
   const tenths = Math.floor((clamped % 1000) / 100);
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${tenths}`;
+}
+
+export async function fetchInspectInfo(): Promise<InspectInfo | null> {
+  try {
+    const res = await fetch("/api/inspect/info");
+    if (!res.ok) {
+      return null;
+    }
+    const data = (await res.json()) as InspectInfo;
+    return data?.offline ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchInspectRecording(): Promise<string> {
+  const res = await fetch("/api/inspect/recording");
+  if (!res.ok) {
+    throw new Error(`Failed to load recording (${res.status})`);
+  }
+  return res.text();
 }
 
 export async function fetchRecordStatus(): Promise<RecordStatus> {

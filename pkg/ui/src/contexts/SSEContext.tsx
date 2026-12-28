@@ -7,10 +7,13 @@ import React, {
   useCallback,
   useRef,
 } from "react";
-import type {
-  ParsedRecording,
-  PlaybackSpeed,
-  RecordedEvent,
+import {
+  fetchInspectInfo,
+  fetchInspectRecording,
+  parseRecordingJSONL,
+  type ParsedRecording,
+  type PlaybackSpeed,
+  type RecordedEvent,
 } from "../utils/recording";
 
 // Traffic Event types
@@ -594,8 +597,15 @@ interface SSEContextType {
   trafficError: string | null;
   isLLMConnected: boolean;
   llmError: string | null;
+  serverMode: "loading" | "live" | "offline";
+  offlineMode: boolean;
+  offlineError: string | null;
   playback: PlaybackState;
-  startPlayback: (recording: ParsedRecording, filename: string) => void;
+  startPlayback: (
+    recording: ParsedRecording,
+    filename: string,
+    options?: { instant?: boolean },
+  ) => void;
   togglePlayback: () => void;
   seekPlayback: (offsetMs: number) => void;
   setPlaybackSpeed: (speed: PlaybackSpeed) => void;
@@ -609,6 +619,8 @@ interface SSEProviderProps {
 }
 
 export function SSEProvider({ children }: SSEProviderProps) {
+  const [serverMode, setServerMode] = useState<"loading" | "live" | "offline">("loading");
+  const [offlineError, setOfflineError] = useState<string | null>(null);
   const [isTrafficConnected, setIsTrafficConnected] = useState(false);
   const [trafficError, setTrafficError] = useState<string | null>(null);
   const [isLLMConnected, setIsLLMConnected] = useState(false);
@@ -682,8 +694,9 @@ export function SSEProvider({ children }: SSEProviderProps) {
     }
   }, [llmConnection]);
 
-  // Connect to traffic SSE
+  // Connect to traffic SSE (live mode only)
   useEffect(() => {
+    if (serverMode !== "live") return;
     trafficConnection.connect(
       "/api/mitm/traffic/sse",
       {
@@ -700,10 +713,11 @@ export function SSEProvider({ children }: SSEProviderProps) {
     );
 
     return () => trafficConnection.disconnect();
-  }, [trafficConnection, trafficStore]);
+  }, [serverMode, trafficConnection, trafficStore]);
 
-  // Connect to LLM conversation SSE
+  // Connect to LLM conversation SSE (live mode only)
   useEffect(() => {
+    if (serverMode !== "live") return;
     llmConnection.connect(
       "/api/llm/conversation/sse",
       {
@@ -730,7 +744,7 @@ export function SSEProvider({ children }: SSEProviderProps) {
     );
 
     return () => llmConnection.disconnect();
-  }, [llmConnection, llmStore]);
+  }, [serverMode, llmConnection, llmStore]);
 
   // Advance timeline playback while playing
   useEffect(() => {
@@ -764,18 +778,38 @@ export function SSEProvider({ children }: SSEProviderProps) {
   }, [playback.active, playback.playing, playback.speed, applyEventsUpTo]);
 
   const startPlayback = useCallback(
-    (recording: ParsedRecording, filename: string) => {
+    (
+      recording: ParsedRecording,
+      filename: string,
+      options?: { instant?: boolean },
+    ) => {
       isPlaybackRef.current = true;
       trafficConnection.disconnect();
       llmConnection.disconnect();
 
       recordedEventsRef.current = recording.events;
       totalMsRef.current = recording.totalDurationMs;
-      speedRef.current = 1;
+      const totalEvents = recording.events.length;
 
+      if (options?.instant) {
+        speedRef.current = 0;
+        applyEventsUpTo(recording.totalDurationMs, true);
+        setPlayback({
+          active: true,
+          filename,
+          playing: false,
+          speed: 0,
+          currentMs: recording.totalDurationMs,
+          totalMs: recording.totalDurationMs,
+          appliedEvents: cursorRef.current,
+          totalEvents,
+        });
+        return;
+      }
+
+      speedRef.current = 1;
       applyEventsUpTo(0, true);
       const initialApplied = cursorRef.current;
-      const totalEvents = recording.events.length;
       const doneAtStart = initialApplied >= totalEvents && recording.totalDurationMs === 0;
 
       setPlayback({
@@ -791,6 +825,39 @@ export function SSEProvider({ children }: SSEProviderProps) {
     },
     [trafficConnection, llmConnection, applyEventsUpTo],
   );
+
+  // Detect read-only offline inspect mode on mount; if active, load the
+  // recording immediately without opening live SSE streams.
+  useEffect(() => {
+    let cancelled = false;
+    fetchInspectInfo()
+      .then(async (info) => {
+        if (cancelled) return;
+        if (!info) {
+          setServerMode("live");
+          return;
+        }
+        setServerMode("offline");
+        try {
+          const text = await fetchInspectRecording();
+          if (cancelled) return;
+          const parsed = parseRecordingJSONL(text, { allowEmpty: true });
+          startPlayback(parsed, info.filename, { instant: true });
+        } catch (err) {
+          if (!cancelled) {
+            setOfflineError(err instanceof Error ? err.message : "Failed to load recording");
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setServerMode("live");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [startPlayback]);
 
   const seekPlayback = useCallback(
     (offsetMs: number) => {
@@ -886,6 +953,9 @@ export function SSEProvider({ children }: SSEProviderProps) {
     trafficError,
     isLLMConnected,
     llmError,
+    serverMode,
+    offlineMode: serverMode === "offline",
+    offlineError,
     playback,
     startPlayback,
     togglePlayback,

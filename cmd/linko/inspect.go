@@ -1,17 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/monsterxx03/linko/pkg/admin"
 	"github.com/monsterxx03/linko/pkg/mitm/llm"
 	"github.com/monsterxx03/linko/pkg/record"
 	"github.com/spf13/cobra"
@@ -19,6 +25,9 @@ import (
 
 var (
 	inspectJSON           bool
+	inspectWeb            bool
+	inspectWebAddr        string
+	inspectNoOpen         bool
 	inspectConversations  bool
 	inspectConversationID string
 	inspectEventID        string
@@ -41,12 +50,13 @@ it without needing a running linko proxy.
 
 Modes:
   (default)               one line per merged HTTP request
+  --web                   start a read-only local web UI to view the recording
   --event <id>            full request/response headers and body of one request
   --conversations         list reconstructed LLM conversations
   --conversation <id>     full messages of one LLM conversation
   --stats                 aggregate counts by host, status, model, tokens
 
-Filters (all modes; HTTP-only filters do not apply to LLM modes):
+Filters (all CLI modes; HTTP-only filters do not apply to LLM modes):
   --host, --method, --status, --path, --grep, --since, --until
 
 Bodies and message content are truncated to --max-body bytes (0 = unlimited).`,
@@ -58,6 +68,9 @@ Bodies and message content are truncated to --max-body bytes (0 = unlimited).`,
 
 func init() {
 	inspectCmd.Flags().BoolVar(&inspectJSON, "json", false, "Print structured JSON output")
+	inspectCmd.Flags().BoolVar(&inspectWeb, "web", false, "Start a read-only local web UI to view the recording (no proxy/sudo)")
+	inspectCmd.Flags().StringVar(&inspectWebAddr, "addr", "", "Listen address for --web (default 127.0.0.1:9810, falls back to a free port if busy)")
+	inspectCmd.Flags().BoolVar(&inspectNoOpen, "no-open", false, "Do not automatically open the browser when using --web")
 	inspectCmd.Flags().BoolVar(&inspectConversations, "conversations", false, "List LLM conversations")
 	inspectCmd.Flags().StringVar(&inspectConversationID, "conversation", "", "Print one LLM conversation's messages")
 	inspectCmd.Flags().StringVar(&inspectEventID, "event", "", "Print full details of one request by event ID")
@@ -77,13 +90,19 @@ func runInspect(cmd *cobra.Command, args []string) error {
 		return errors.New("--max-body must be >= 0")
 	}
 	modes := 0
-	for _, set := range []bool{inspectConversations, inspectConversationID != "", inspectEventID != "", inspectStats} {
+	for _, set := range []bool{inspectWeb, inspectConversations, inspectConversationID != "", inspectEventID != "", inspectStats} {
 		if set {
 			modes++
 		}
 	}
 	if modes > 1 {
-		return errors.New("use only one of --conversations, --conversation, --event, --stats")
+		return errors.New("use only one of --web, --conversations, --conversation, --event, --stats")
+	}
+	if inspectWeb && inspectJSON {
+		return errors.New("--web cannot be combined with --json")
+	}
+	if inspectWeb && hasAnyInspectFilter() {
+		return errors.New("--web displays the full recording; filter directly in the web UI")
 	}
 
 	filter, err := buildInspectFilter()
@@ -94,6 +113,10 @@ func runInspect(cmd *cobra.Command, args []string) error {
 	rec, err := record.LoadRecording(args[0])
 	if err != nil {
 		return err
+	}
+
+	if inspectWeb {
+		return runInspectWeb(args[0])
 	}
 
 	llmMode := inspectConversations || inspectConversationID != ""
@@ -112,6 +135,45 @@ func runInspect(cmd *cobra.Command, args []string) error {
 		return inspectStatsView(rec, filter)
 	default:
 		return inspectTrafficList(rec, filter)
+	}
+}
+
+func hasAnyInspectFilter() bool {
+	return inspectHosts != "" || inspectMethods != "" || inspectStatuses != "" ||
+		inspectPath != "" || inspectGrep != "" || inspectSince != "" || inspectUntil != ""
+}
+
+func runInspectWeb(recordingPath string) error {
+	srv := admin.NewInspectServer(inspectWebAddr, recordingPath)
+	if err := srv.Start(); err != nil {
+		return err
+	}
+	defer srv.Stop()
+
+	url := srv.URL()
+	fmt.Printf("Inspect UI (read-only): %s\n", url)
+	fmt.Printf("Recording: %s\n", recordingPath)
+	fmt.Println("Press Ctrl+C to stop")
+
+	if !inspectNoOpen {
+		openBrowser(url)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	return nil
+}
+
+func openBrowser(url string) {
+	switch runtime.GOOS {
+	case "darwin":
+		_ = exec.Command("open", url).Start()
+	case "linux":
+		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+			return
+		}
+		_ = exec.Command("xdg-open", url).Start()
 	}
 }
 
