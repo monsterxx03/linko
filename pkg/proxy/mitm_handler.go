@@ -99,6 +99,60 @@ func (h *MITMHandler) getBufferedData(reader *mitm.PeekReader) []byte {
 	return buffered
 }
 
+// HandleHostConnection handles a TLS MITM connection given a target host
+// (domain name or IP string) and port. If the host is not in the whitelist,
+// it returns a BufferedConn with any peeked bytes so the caller can fall back
+// to raw TCP relay.
+func (h *MITMHandler) HandleHostConnection(clientConn net.Conn, targetHost string, targetPort int, upstream mitm.UpstreamClient) (net.Conn, error) {
+	if !h.manager.IsEnabled() {
+		return nil, fmt.Errorf("MITM is not enabled")
+	}
+
+	peekReader := mitm.NewPeekReader(clientConn)
+
+	if len(h.whitelist) > 0 {
+		hostToCheck := targetHost
+		if sni, err := h.extractSNI(peekReader); err == nil && sni != "" {
+			hostToCheck = sni
+		}
+		if hostToCheck == "" || !h.isInWhitelist(hostToCheck) {
+			h.logger.Debug("Host not in whitelist, skipping MITM",
+				"host", hostToCheck, "target", targetHost)
+			buffered := h.getBufferedData(peekReader)
+			return &BufferedConn{Conn: clientConn, buffered: buffered}, nil
+		}
+	}
+
+	handler := h.manager.ConnectionHandlerWithPeekReader(upstream, peekReader)
+	if err := handler.HandleHostConnection(clientConn, targetHost, targetPort); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// RelayPlainHTTP relays plaintext HTTP traffic through the MITM inspector chain
+// when enabled and permitted by the whitelist. Returns false if the host was
+// skipped due to whitelist (caller should relay raw without inspection).
+func (h *MITMHandler) RelayPlainHTTP(clientConn, serverConn net.Conn, hostname string) (bool, error) {
+	if !h.IsEnabled() {
+		return false, nil
+	}
+	if len(h.whitelist) > 0 && !h.isInWhitelist(hostname) {
+		return false, nil
+	}
+	handler := h.manager.ConnectionHandlerWithPeekReader(nil, nil)
+	return true, handler.RelayPlainHTTP(clientConn, serverConn, hostname)
+}
+
+// IsInWhitelist reports whether domain is permitted by the MITM whitelist
+// (returns true when no whitelist is configured).
+func (h *MITMHandler) IsInWhitelist(domain string) bool {
+	if len(h.whitelist) == 0 {
+		return true
+	}
+	return h.isInWhitelist(domain)
+}
+
 // IsEnabled returns whether MITM handling is enabled
 func (h *MITMHandler) IsEnabled() bool {
 	return h.manager != nil && h.manager.IsEnabled()

@@ -113,12 +113,14 @@ func (d *darwinFirewallManager) SetupFirewallRules() error {
 		return fmt.Errorf("failed to enable pf: %w", err)
 	}
 
-	if d.fm.redirectOpt.ForceIPv4 {
+	if d.fm.redirectOpt.ForceIPv4 && !d.fm.redirectOpt.IsScoped() {
 		d.disableInterfaceIPv6(d.getDefaultInterface())
 	}
 
-	slog.Info("killing existing pf states for redirected ports...")
-	d.killPfStates()
+	if !d.fm.redirectOpt.IsScoped() {
+		slog.Info("killing existing pf states for redirected ports...")
+		d.killPfStates()
+	}
 	slog.Info("firewall rules setup complete")
 	return nil
 }
@@ -135,6 +137,7 @@ type firewallRuleData struct {
 	RedirectPorts  []int // 通用重定向端口列表: 80(HTTP), 443(HTTPS), 22(SSH)
 	ForceIPv4      bool
 	MITMGID        int
+	TargetGID      int
 	ExtIf          string // 动态检测的默认网络接口
 }
 
@@ -169,6 +172,26 @@ rdr pass on $lo_if inet proto udp from $ext_if to any port 53 -> 127.0.0.1 port 
 rdr pass on $lo_if inet proto tcp from $ext_if to any port { {{range $i, $port := .RedirectPorts}}{{if $i}}, {{end}}{{$port}}{{end}} } -> 127.0.0.1 port $linko_port
 {{end}}
 
+{{if .TargetGID}}
+pass out proto tcp from any to <{{.ForceTableName}}> group = {{.TargetGID}} tag FORCE_PROXY
+
+# Filtering rules (scoped to target process GID {{.TargetGID}})
+{{if and .ForceIPv4 .RedirectPorts}}
+block return-rst out quick on $ext_if inet6 proto tcp from any to any port { {{range $i, $port := .RedirectPorts}}{{if $i}}, {{end}}{{$port}}{{end}} } group = {{.TargetGID}}
+{{end}}
+{{if and .ForceIPv4 .RedirectDNS}}
+block return out quick on $ext_if inet6 proto { udp, tcp } from any to any port 53 group = {{.TargetGID}}
+{{end}}
+{{if .RedirectDNS}}
+pass out on $ext_if route-to $lo_if inet proto udp from $ext_if to any port 53 group = {{.TargetGID}}
+{{end}}
+
+{{if .RedirectPorts}}
+pass out on $ext_if route-to $lo_if inet proto tcp from $ext_if to any port { {{range $i, $port := .RedirectPorts}}{{if $i}}, {{end}}{{$port}}{{end}} } group = {{.TargetGID}} keep state
+{{end}}
+
+pass out quick proto tcp from any to <{{.TableName}}> group = {{.TargetGID}} ! tagged FORCE_PROXY
+{{else}}
 pass out proto tcp from any to <{{.ForceTableName}}> tag FORCE_PROXY
 
 # Filtering rules (must come after translation)
@@ -188,6 +211,7 @@ pass out on $ext_if route-to $lo_if inet proto tcp from $ext_if to any port { {{
 
 pass out quick proto udp from any to { {{range $i, $ip := .CNDNS}}{{if $i}}, {{end}}{{$ip}}{{end}} } port 53 group = {{.MITMGID}} # skip cn dns for linko itself
 pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
+{{end}}
 `
 
 	data := firewallRuleData{
@@ -202,6 +226,7 @@ pass out quick proto tcp from any to <{{.TableName}}> ! tagged FORCE_PROXY
 		RedirectPorts:  redirectPorts,
 		ForceIPv4:      d.fm.redirectOpt.ForceIPv4,
 		MITMGID:        d.fm.mitmGID,
+		TargetGID:      d.fm.redirectOpt.TargetGID,
 		ExtIf:          d.getDefaultInterface(),
 	}
 

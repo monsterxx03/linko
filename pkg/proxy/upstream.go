@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -157,8 +158,13 @@ func (u *UpstreamClient) connectHTTP(targetHost string, targetPort int) (net.Con
 
 	_ = conn.SetDeadline(time.Now().Add(defaultUpstreamTimeout))
 
-	// Send CONNECT request
-	connectReq := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", targetHost, targetPort, targetHost, targetPort)
+	// Send CONNECT request (with optional Basic proxy authentication)
+	var authHeader string
+	if u.config.Username != "" {
+		cred := base64.StdEncoding.EncodeToString([]byte(u.config.Username + ":" + u.config.Password))
+		authHeader = fmt.Sprintf("Proxy-Authorization: Basic %s\r\n", cred)
+	}
+	connectReq := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n%s\r\n", targetHost, targetPort, targetHost, targetPort, authHeader)
 	if _, err := conn.Write([]byte(connectReq)); err != nil {
 		conn.Close()
 		return nil, err

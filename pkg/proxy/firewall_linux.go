@@ -56,6 +56,12 @@ func (l *linuxFirewallManager) SetupFirewallRules() error {
 		slog.Warn("cgroupv2 setup failed, relying on SO_MARK only", "error", err)
 	}
 
+	if l.fm.redirectOpt.TargetCgroup != "" {
+		if _, err := SetupTargetCgroup(l.fm.redirectOpt.TargetCgroup); err != nil {
+			return err
+		}
+	}
+
 	// 3. Resolve reserved domains
 	slog.Info("resolving reserved domains...")
 	if err := l.fm.resolveReservedDomains(); err != nil {
@@ -127,12 +133,14 @@ func (l *linuxFirewallManager) SetupFirewallRules() error {
 		return fmt.Errorf("apply nftables rules: %w", err)
 	}
 
-	if l.fm.redirectOpt.ForceIPv4 {
+	if l.fm.redirectOpt.ForceIPv4 && !l.fm.redirectOpt.IsScoped() {
 		l.disableInterfaceIPv6()
 	}
 
-	// 10. Flush conntrack to force re-establishment through new rules
-	l.flushConntrack()
+	// 10. Flush conntrack to force re-establishment through new rules (global mode only)
+	if !l.fm.redirectOpt.IsScoped() {
+		l.flushConntrack()
+	}
 
 	slog.Info("nftables firewall rules setup complete")
 	return nil
@@ -148,6 +156,7 @@ type nftablesRuleData struct {
 	RedirectDNS   bool
 	RedirectPorts []int
 	ForceIPv4     bool
+	TargetCgroup  string
 }
 
 func (l *linuxFirewallManager) renderNftablesConfig(
@@ -222,12 +231,16 @@ table ip linko {
         type nat hook output priority -100; policy accept
 
         # ⭐ PID-aware loop prevention: packets from linko's own sockets
-        #    (identified by the /linko cgroup) bypass DNAT entirely. The
-        #    cgroup is set up at startup by moving the linko process into
-        #    /sys/fs/cgroup/linko/. The socket cgroupv2 expression reads
-        #    the socket owner's cgroup path at the kernel level, before
-        #    any DNAT/redirect is applied.
+        #    (identified by the /linko cgroup) bypass DNAT entirely.
         socket cgroupv2 level 1 "/linko" accept
+        {{- if .TargetCgroup }}
+
+        # Scoped mode: only redirect traffic from the target process cgroup
+        socket cgroupv2 level 1 "{{ .TargetCgroup }}" jump output_target
+    }
+
+    chain output_target {
+        {{- end }}
 
         # Force proxy targets — always redirected even if also in reserved set
         ip daddr @force_proxy_ips tcp dport { {{ range $i, $port := .RedirectPorts }}{{ if $i }}, {{ end }}{{ $port }}{{ end }} } dnat to 127.0.0.1:{{ .ProxyPort }}
@@ -260,6 +273,12 @@ table ip6 linko_v6 {
         type filter hook output priority 0; policy accept;
         socket cgroupv2 level 1 "/linko" accept
         ip6 daddr ::1 accept
+        {{- if .TargetCgroup }}
+        socket cgroupv2 level 1 "{{ .TargetCgroup }}" jump output_filter_target
+    }
+
+    chain output_filter_target {
+        {{- end }}
         {{- if .RedirectDNS }}
         udp dport 53 counter reject with icmpv6 type adm-prohibited
         tcp dport 53 counter reject with tcp reset
@@ -281,6 +300,7 @@ table ip6 linko_v6 {
 		RedirectDNS:   l.fm.redirectOpt.RedirectDNS,
 		RedirectPorts: redirectPorts,
 		ForceIPv4:     l.fm.redirectOpt.ForceIPv4,
+		TargetCgroup:  l.fm.redirectOpt.TargetCgroup,
 	}
 
 	var buf bytes.Buffer
@@ -491,6 +511,7 @@ func (l *linuxFirewallManager) CleanupFirewallRules() error {
 	// will fail with EBUSY — that's expected and the cgroup will be
 	// cleaned up on the next reboot or by 'linko cleanup'.
 	CleanupLinkoCgroup()
+	CleanupTargetCgroup(l.fm.redirectOpt.TargetCgroup)
 
 	if err := l.restoreInterfaceIPv6(); err != nil {
 		slog.Warn("failed to restore Linux IPv6 sysctl setting", "error", err)

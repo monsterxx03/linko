@@ -38,6 +38,21 @@ type RedirectOption struct {
 
 	// Reject IPv6 TCP connections on redirected ports so clients fall back to IPv4
 	ForceIPv4 bool
+
+	// TargetGID (macOS): when > 0, redirect only traffic owned by this GID
+	// (the spawned target command and its descendants) instead of all system
+	// traffic, without disturbing existing connections or interface IPv6.
+	TargetGID int
+
+	// TargetCgroup (Linux): when non-empty (e.g. "/linko_target"), redirect only
+	// traffic from sockets in this cgroupv2 hierarchy.
+	TargetCgroup string
+}
+
+// IsScoped reports whether redirection is restricted to a specific target
+// process group/cgroup rather than system-wide.
+func (o RedirectOption) IsScoped() bool {
+	return o.TargetGID > 0 || o.TargetCgroup != ""
 }
 
 type FirewallManager struct {

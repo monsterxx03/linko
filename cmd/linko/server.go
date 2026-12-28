@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -15,18 +17,29 @@ import (
 	"github.com/monsterxx03/linko/pkg/record"
 )
 
+// ServerReadyInfo carries runtime addresses/paths populated once the server
+// listeners, MITM manager, and firewall rules are active.
+type ServerReadyInfo struct {
+	ExplicitProxyURL string
+	CACertPath       string
+}
+
 // ServerConfig 通用服务器配置
 type ServerConfig struct {
-	DNSSplitter    *dns.DNSSplitter
-	DNSCache       *dns.DNSCache
-	RedirectOption proxy.RedirectOption
-	SkipCN         bool          // 是否跳过中国IP分流
-	ForceMITM      bool          // 强制启用 MITM（用于 mitm 命令）
-	EnableDNS      bool          // 是否启用 DNS 服务器
-	RecordPath     string        // 可选：启动时直接录制到的文件路径
-	RecordRaw      bool          // 可选：录制时保留敏感请求头原文
-	StopAfter      time.Duration // >0 时，就绪后自动运行这么久再退出（capture 用）
-	OnReady        func()        // 服务就绪（监听与防火墙规则就位）后调用一次
+	DNSSplitter         *dns.DNSSplitter
+	DNSCache            *dns.DNSCache
+	RedirectOption      proxy.RedirectOption
+	SkipCN              bool          // 是否跳过中国IP分流
+	ForceMITM           bool          // 强制启用 MITM（用于 mitm 命令）
+	EnableDNS           bool          // 是否启用 DNS 服务器
+	EnableExplicitProxy bool          // 是否同时启动显式 HTTP/HTTPS 代理（用于接管子进程代理环境变量）
+	RecordPath          string        // 可选：启动时直接录制到的文件路径
+	RecordRaw           bool          // 可选：录制时保留敏感请求头原文
+	StopAfter           time.Duration // >0 时，就绪后自动运行这么久再退出（capture 用）
+	OnReady             func()        // 服务就绪（监听与防火墙规则就位）后调用一次
+	// RunTarget, when set, runs after the server and firewall are ready; the
+	// server shuts down as soon as RunTarget returns (or a signal arrives).
+	RunTarget func(ctx context.Context, ready ServerReadyInfo) error
 }
 
 // RunServer 通用服务器启动函数
@@ -40,8 +53,10 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 	}
 
 	var transparentProxy *proxy.TransparentProxy
+	var explicitProxy *proxy.HTTPProxy
 	var dnsServer *dns.DNSServer
 	var mitmManager *mitm.Manager
+	var mitmHandler *proxy.MITMHandler
 	var adminServer *admin.AdminServer
 	var firewallManager *proxy.FirewallManager
 
@@ -99,12 +114,23 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 		} else {
 			slog.Info("MITM enabled", "ca_certificate", mitmManager.GetCACertificatePath())
 
-			mitmHandler := proxy.NewMITMHandler(transparentProxy, mitmManager, cfg.MITM.Whitelist, logger)
+			mitmHandler = proxy.NewMITMHandler(transparentProxy, mitmManager, cfg.MITM.Whitelist, logger)
 			transparentProxy.SetMITMHandler(mitmHandler)
 			if len(cfg.MITM.Whitelist) > 0 {
 				slog.Info("MITM whitelist configured", "domains", cfg.MITM.Whitelist)
 			}
 		}
+	}
+
+	if sc.EnableExplicitProxy {
+		explicitProxy = proxy.NewHTTPProxy("127.0.0.1:0", upstreamClient, logger)
+		if mitmHandler != nil {
+			explicitProxy.SetMITMHandler(mitmHandler)
+		}
+		if err := explicitProxy.Start(); err != nil {
+			return err
+		}
+		defer explicitProxy.Stop()
 	}
 
 	// 启动 Admin 服务器
@@ -148,7 +174,11 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 
 	// 设置防火墙规则
 	if cfg.Firewall.EnableAuto {
-		firewallManager = setupFirewall(cfg, sc)
+		var fwErr error
+		firewallManager, fwErr = setupFirewall(cfg, sc)
+		if fwErr != nil && sc.RedirectOption.IsScoped() {
+			return fmt.Errorf("failed to setup per-process firewall rules: %w", fwErr)
+		}
 		if firewallManager != nil {
 			defer func() {
 				deferFunc(firewallManager)
@@ -156,9 +186,36 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 		}
 	}
 
-	// 等待退出信号（或 capture 的定时窗口结束）
+	ready := ServerReadyInfo{}
+	if explicitProxy != nil {
+		ready.ExplicitProxyURL = explicitProxy.URL()
+	}
+	if mitmManager != nil {
+		ready.CACertPath = mitmManager.GetCACertificatePath()
+	}
+
+	// 等待退出信号（或 capture 的定时窗口 / 目标命令结束）
 	if sc.OnReady != nil {
 		sc.OnReady()
+	}
+	if sc.RunTarget != nil {
+		targetCtx, cancelTarget := context.WithCancel(context.Background())
+		defer cancelTarget()
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-sigChan:
+				cancelTarget()
+			case <-stopWatch:
+			}
+		}()
+		runErr := sc.RunTarget(targetCtx, ready)
+		close(stopWatch)
+		// Brief grace window so asynchronous event bus publications from
+		// closing connections flush to the recording before shutdown.
+		time.Sleep(150 * time.Millisecond)
+		slog.Info("target command finished, shutting down server...")
+		return runErr
 	}
 	if sc.StopAfter > 0 {
 		select {
@@ -174,7 +231,7 @@ func RunServer(cfg *config.Config, sc *ServerConfig, logger *slog.Logger) error 
 	return nil
 }
 
-func setupFirewall(cfg *config.Config, sc *ServerConfig) *proxy.FirewallManager {
+func setupFirewall(cfg *config.Config, sc *ServerConfig) (*proxy.FirewallManager, error) {
 	slog.Info("setting up firewall rules")
 
 	forceProxyIPs, err := proxy.ResolveHosts(cfg.Firewall.ForceProxyHosts, cfg.DNS.DomesticDNS)
@@ -207,10 +264,10 @@ func setupFirewall(cfg *config.Config, sc *ServerConfig) *proxy.FirewallManager 
 	if err := firewallManager.SetupFirewallRules(); err != nil {
 		slog.Warn("failed to setup firewall rules", "error", err)
 		slog.Info("please ensure you have sudo privileges")
-		return nil
+		return nil, err
 	}
 	slog.Info("firewall rules configured successfully")
-	return firewallManager
+	return firewallManager, nil
 }
 
 func deferFunc(firewallManager *proxy.FirewallManager) {

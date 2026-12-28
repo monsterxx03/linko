@@ -7,12 +7,45 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // linkoCgroupPath is the cgroupv2 directory used to identify the linko
 // process for PID-aware loop prevention in nftables. The path is relative
 // to the cgroupv2 mount point (/sys/fs/cgroup).
 const linkoCgroupPath = "/sys/fs/cgroup/linko"
+
+// TargetCgroupFullPath returns the filesystem path under /sys/fs/cgroup for a
+// level-1 cgroup name such as "/linko_target".
+func TargetCgroupFullPath(name string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	return filepath.Join("/sys/fs/cgroup", clean)
+}
+
+// SetupTargetCgroup creates a level-1 cgroupv2 directory used to isolate a
+// spawned capture target process and its descendants.
+func SetupTargetCgroup(name string) (string, error) {
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.procs"); err != nil {
+		return "", fmt.Errorf("cgroupv2 is required for per-process capture on Linux: %w", err)
+	}
+	fullPath := TargetCgroupFullPath(name)
+	if err := os.MkdirAll(fullPath, 0755); err != nil {
+		return "", fmt.Errorf("create target cgroup %s: %w", fullPath, err)
+	}
+	slog.Info("target cgroupv2 created", "path", fullPath)
+	return fullPath, nil
+}
+
+// CleanupTargetCgroup removes a target cgroup directory created by SetupTargetCgroup.
+func CleanupTargetCgroup(name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	fullPath := TargetCgroupFullPath(name)
+	if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
+		slog.Debug("removing target cgroup", "path", fullPath, "error", err)
+	}
+}
 
 // setupLinkoCgroup creates a dedicated cgroupv2 directory for the linko
 // process and moves the current process (and all its threads) into it.
@@ -86,12 +119,19 @@ func setupLinkoCgroup() error {
 // sockets still reference this cgroup path.
 func CleanupLinkoCgroup() {
 	if err := os.Remove(linkoCgroupPath); err != nil {
-		if os.IsNotExist(err) {
-			return // nothing to clean up
+		if !os.IsNotExist(err) {
+			// EBUSY is expected when linko is still running — do not log as error.
+			slog.Debug("removing linko cgroup (expected if process still running)",
+				"path", linkoCgroupPath, "error", err,
+			)
 		}
-		// EBUSY is expected when linko is still running — do not log as error.
-		slog.Debug("removing linko cgroup (expected if process still running)",
-			"path", linkoCgroupPath, "error", err,
-		)
+	}
+	// Also sweep any stale target cgroups left behind by a crashed capture session.
+	if matches, err := filepath.Glob("/sys/fs/cgroup/linko_target_*"); err == nil {
+		for _, m := range matches {
+			if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
+				slog.Debug("removing stale target cgroup", "path", m, "error", err)
+			}
+		}
 	}
 }

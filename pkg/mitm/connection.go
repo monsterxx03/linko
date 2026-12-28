@@ -60,8 +60,16 @@ func NewConnectionHandler(
 	}
 }
 
-// HandleConnection handles a MITM connection
+// HandleConnection handles a MITM connection given a resolved target IP.
 func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.IP, targetPort int) error {
+	return h.HandleHostConnection(clientConn, targetIP.String(), targetPort)
+}
+
+// HandleHostConnection handles a TLS MITM connection given a target host
+// (domain name or IP string) and port. When an upstream proxy is enabled,
+// the extracted SNI hostname (falling back to targetHost) is passed to the
+// upstream so DNS resolution happens on the upstream side.
+func (h *ConnectionHandler) HandleHostConnection(clientConn net.Conn, targetHost string, targetPort int) error {
 	defer clientConn.Close()
 
 	// Use provided peekReader or create a new one
@@ -75,15 +83,15 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 	_ = clientConn.SetDeadline(time.Now().Add(defaultTLSHandshakeTimeout))
 
 	// First, peek at the ClientHello to extract SNI
-	hostname, err := h.peekSNI(peekReader, targetIP)
+	hostname, err := h.peekSNIHost(peekReader, targetHost)
 	if err != nil {
-		h.logger.Debug("SNI extraction failed, using target IP", "error", err, "target_ip", targetIP.String())
-		hostname = targetIP.String()
+		h.logger.Debug("SNI extraction failed, using target host", "error", err, "target_host", targetHost)
+		hostname = targetHost
 	}
 
 	h.logger.Debug("MITM connection",
 		"hostname", hostname,
-		"target_ip", targetIP.String(),
+		"target_host", targetHost,
 		"target_port", targetPort,
 	)
 
@@ -95,9 +103,12 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 
 	// Connect to target server
 	var serverConn net.Conn
-	targetHost := targetIP.String()
 	if h.upstream != nil && h.upstream.IsEnabled() {
-		serverConn, err = h.upstream.Connect(targetHost, targetPort)
+		dialHost := hostname
+		if dialHost == "" {
+			dialHost = targetHost
+		}
+		serverConn, err = h.upstream.Connect(dialHost, targetPort)
 		if err != nil {
 			return fmt.Errorf("failed to connect to upstream: %w", err)
 		}
@@ -143,8 +154,20 @@ func (h *ConnectionHandler) HandleConnection(clientConn net.Conn, targetIP net.I
 	return h.relayTraffic(clientTLS, serverTLS, hostname)
 }
 
+// RelayPlainHTTP relays an already-established plaintext HTTP stream between
+// client and server through the inspector chain.
+func (h *ConnectionHandler) RelayPlainHTTP(client, server net.Conn, hostname string) error {
+	return h.relayTraffic(client, server, hostname)
+}
+
 // peekSNI extracts SNI from the connection using a PeekReader
 func (h *ConnectionHandler) peekSNI(peekReader *PeekReader, targetIP net.IP) (string, error) {
+	return h.peekSNIHost(peekReader, targetIP.String())
+}
+
+// peekSNIHost extracts SNI from the connection using a PeekReader, falling
+// back to fallbackHost if SNI is absent.
+func (h *ConnectionHandler) peekSNIHost(peekReader *PeekReader, fallbackHost string) (string, error) {
 	// First, peek at the TLS record header to get the full record length
 	header, err := peekReader.Peek(5)
 	if err != nil {
@@ -174,8 +197,8 @@ func (h *ConnectionHandler) peekSNI(peekReader *PeekReader, targetIP net.IP) (st
 		return sniInfo.Hostname, nil
 	}
 
-	// Fall back to target IP
-	return targetIP.String(), nil
+	// Fall back to target host
+	return fallbackHost, nil
 }
 
 // ALPN protocol IDs. The HTTP inspectors only understand HTTP/1.x framing,
